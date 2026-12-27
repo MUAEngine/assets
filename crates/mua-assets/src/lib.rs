@@ -11,7 +11,7 @@
 //! |--------|--------|-----------|
 //! | **OBJ** | **working** | Text, fully specified, no dependency. Every tool exports it. |
 //! | **MTL** | **working** | OBJ's companion material format. |
-//! | glTF 2.0 | planned | The modern open standard, and what [non-goal N4] names. |
+//! | **glTF 2.0** | **working** | `.gltf` and `.glb`, node hierarchy, sparse accessors, metallic-roughness materials. The modern open standard, and what [non-goal N4] names. |
 //! | FBX | **not planned** — see below | |
 //! | USD | planned, later | |
 //!
@@ -51,11 +51,13 @@
 //! assert_eq!(scene.meshes[0].normals.len(), 3);
 //! ```
 
+mod base64;
 mod error;
+pub mod gltf;
 pub mod json;
 mod mesh;
 pub mod mtl;
 pub mod obj;
 
 pub use error::{AssetError, Location};
-pub use mesh::{Material, Mesh, Scene};
+pub use mesh::{generate_normals_by_position, Image, ImageSource, Material, Mesh, Scene};

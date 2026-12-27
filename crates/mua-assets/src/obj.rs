@@ -33,7 +33,7 @@ use std::path::Path;
 use mua_math::{Vec2, Vec3};
 
 use crate::error::{AssetError, Location};
-use crate::mesh::{Mesh, Scene};
+use crate::mesh::{Image, Mesh, Scene};
 use crate::mtl;
 
 /// A face vertex, as written in the file: the triple that identifies one
@@ -90,6 +90,7 @@ struct Parser {
     /// MTL files named by `mtllib`, in order.
     libraries: Vec<String>,
     materials: Vec<crate::mesh::Material>,
+    images: Vec<Image>,
     line: u32,
 }
 
@@ -104,6 +105,7 @@ impl Parser {
             current: Builder::new(String::new(), None),
             libraries: Vec::new(),
             materials: Vec::new(),
+            images: Vec::new(),
             line: 0,
         }
     }
@@ -312,7 +314,11 @@ impl Parser {
                 b.mesh.name = format!("mesh{i}");
             }
         }
-        Scene { meshes: meshes.into_iter().map(|b| b.mesh).collect(), materials: self.materials }
+        Scene {
+            meshes: meshes.into_iter().map(|b| b.mesh).collect(),
+            materials: self.materials,
+            images: self.images,
+        }
     }
 }
 
@@ -355,13 +361,14 @@ fn generate_normals(mesh: &mut Mesh, source: &[u32]) {
 ///
 /// Returns the first malformed statement, with its line number.
 pub fn parse(text: &str) -> Result<Scene, AssetError> {
-    parse_with_materials(text, Vec::new()).map(|(scene, _)| scene)
+    parse_with_materials(text, Vec::new(), Vec::new()).map(|(scene, _)| scene)
 }
 
 /// Parses OBJ text against a known material set.
 ///
 /// Returns the scene and the `mtllib` names the file asked for, so a caller
-/// that resolves paths itself can see what it was expected to supply.
+/// that resolves paths itself can see what it was expected to supply. The
+/// images are the ones those materials refer to by index.
 ///
 /// # Errors
 ///
@@ -369,9 +376,11 @@ pub fn parse(text: &str) -> Result<Scene, AssetError> {
 pub fn parse_with_materials(
     text: &str,
     materials: Vec<crate::mesh::Material>,
+    images: Vec<Image>,
 ) -> Result<(Scene, Vec<String>), AssetError> {
     let mut p = Parser::new();
     p.materials = materials;
+    p.images = images;
     let mut tokens: Vec<&str> = Vec::new();
     for (i, raw) in text.lines().enumerate() {
         p.line = i as u32 + 1;
@@ -406,17 +415,25 @@ pub fn load(path: impl AsRef<Path>) -> Result<Scene, AssetError> {
     // Materials must be known before the geometry is parsed, because `usemtl`
     // resolves to an index as it is read. So: parse once to discover the
     // libraries, load them, then parse again with the materials in hand.
-    let (_, libraries) = parse_with_materials(&text, Vec::new())?;
+    let (_, libraries) = parse_with_materials(&text, Vec::new(), Vec::new())?;
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let mut materials = Vec::new();
+    let mut images = Vec::new();
     for lib in &libraries {
         if let Ok(mtl_text) = std::fs::read_to_string(dir.join(lib)) {
-            if let Ok(found) = mtl::parse(&mtl_text) {
-                materials.extend(found);
+            if let Ok((found, found_images)) = mtl::parse(&mtl_text) {
+                // Image indices in those materials are relative to their own
+                // library, so they shift by however many images came before.
+                let base = images.len();
+                for mut m in found {
+                    m.diffuse_map = m.diffuse_map.map(|i| i + base);
+                    materials.push(m);
+                }
+                images.extend(found_images);
             }
         }
     }
-    let (scene, _) = parse_with_materials(&text, materials)?;
+    let (scene, _) = parse_with_materials(&text, materials, images)?;
     Ok(scene)
 }
 
@@ -626,7 +643,7 @@ mod tests {
             crate::mesh::Material { name: "blue".into(), ..Default::default() },
         ];
         let text = "v 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl blue\nf 1 2 3\n";
-        let (s, _) = parse_with_materials(text, materials).expect("parses");
+        let (s, _) = parse_with_materials(text, materials, Vec::new()).expect("parses");
         assert_eq!(s.meshes[0].material, Some(1));
     }
 
@@ -640,7 +657,7 @@ mod tests {
         let text = "v 0 0 0\nv 1 0 0\nv 0 1 0\n\
                     usemtl red\nf 1 2 3\n\
                     usemtl blue\nf 3 2 1\n";
-        let (s, _) = parse_with_materials(text, materials).expect("parses");
+        let (s, _) = parse_with_materials(text, materials, Vec::new()).expect("parses");
         assert_eq!(s.meshes.len(), 2);
         assert_eq!(s.meshes[0].material, Some(0));
         assert_eq!(s.meshes[1].material, Some(1));
@@ -655,7 +672,7 @@ mod tests {
     #[test]
     fn mtllib_names_are_reported() {
         let text = "mtllib a.mtl b.mtl\nmtllib c.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
-        let (_, libs) = parse_with_materials(text, Vec::new()).expect("parses");
+        let (_, libs) = parse_with_materials(text, Vec::new(), Vec::new()).expect("parses");
         assert_eq!(libs, vec!["a.mtl", "b.mtl", "c.mtl"]);
     }
 

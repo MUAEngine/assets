@@ -14,9 +14,9 @@
 use mua_math::Vec3;
 
 use crate::error::{AssetError, Location};
-use crate::mesh::Material;
+use crate::mesh::{Image, ImageSource, Material};
 
-/// Parses MTL text into materials, in file order.
+/// Parses MTL text into materials and the images they name, in file order.
 ///
 /// A statement before the first `newmtl` is ignored rather than rejected: it
 /// has no material to apply to, and exporters occasionally emit a stray
@@ -25,8 +25,9 @@ use crate::mesh::Material;
 /// # Errors
 ///
 /// Returns the first malformed value, with its line number.
-pub fn parse(text: &str) -> Result<Vec<Material>, AssetError> {
+pub fn parse(text: &str) -> Result<(Vec<Material>, Vec<Image>), AssetError> {
     let mut out: Vec<Material> = Vec::new();
+    let mut images: Vec<Image> = Vec::new();
     for (i, raw) in text.lines().enumerate() {
         let at = Location { line: i as u32 + 1 };
         let line = raw.split('#').next().unwrap_or("").trim();
@@ -78,11 +79,22 @@ pub fn parse(text: &str) -> Result<Vec<Material>, AssetError> {
             "Tr" => {
                 m.opacity = (1.0 - number(args.first().copied().unwrap_or("0"))?).clamp(0.0, 1.0);
             }
-            "map_Kd" => m.diffuse_map = texture_path(&args),
+            "map_Kd" => {
+                if let Some(path) = texture_path(&args) {
+                    // Deduplicated: a library where twelve materials share one
+                    // texture should name it once.
+                    let source = ImageSource::Path(path.clone());
+                    let existing = images.iter().position(|i| i.source == source);
+                    m.diffuse_map = Some(existing.unwrap_or_else(|| {
+                        images.push(Image { name: path, source });
+                        images.len() - 1
+                    }));
+                }
+            }
             _ => {}
         }
     }
-    Ok(out)
+    Ok((out, images))
 }
 
 /// Extracts the filename from a `map_*` statement.
@@ -122,15 +134,18 @@ mod tests {
     // honest test.
     #[allow(clippy::float_cmp)]
     fn a_material_round_trips() {
-        let m = parse("newmtl wood\nKd 0.8 0.6 0.4\nKs 1 1 1\nNs 32\nd 0.5\nmap_Kd wood.png\n")
-            .expect("parses");
+        let (m, images) =
+            parse("newmtl wood\nKd 0.8 0.6 0.4\nKs 1 1 1\nNs 32\nd 0.5\nmap_Kd wood.png\n")
+                .expect("parses");
         assert_eq!(m.len(), 1);
         assert_eq!(m[0].name, "wood");
         assert_eq!(m[0].diffuse, Vec3::new(0.8, 0.6, 0.4));
         assert_eq!(m[0].specular, Vec3::ONE);
         assert_eq!(m[0].shininess, 32.0);
         assert_eq!(m[0].opacity, 0.5);
-        assert_eq!(m[0].diffuse_map.as_deref(), Some("wood.png"));
+        assert_eq!(m[0].diffuse_map, Some(0));
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].source, ImageSource::Path("wood.png".to_owned()));
     }
 
     #[test]
@@ -138,7 +153,7 @@ mod tests {
     // honest test.
     #[allow(clippy::float_cmp)]
     fn several_materials_keep_file_order() {
-        let m = parse("newmtl a\nKd 1 0 0\nnewmtl b\nKd 0 1 0\n").expect("parses");
+        let (m, _) = parse("newmtl a\nKd 1 0 0\nnewmtl b\nKd 0 1 0\n").expect("parses");
         assert_eq!(m.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["a", "b"]);
         assert_eq!(m[1].diffuse, Vec3::new(0.0, 1.0, 0.0));
     }
@@ -148,7 +163,7 @@ mod tests {
     // honest test.
     #[allow(clippy::float_cmp)]
     fn tr_is_the_complement_of_d() {
-        assert_eq!(parse("newmtl a\nTr 0.25\n").unwrap()[0].opacity, 0.75);
+        assert_eq!(parse("newmtl a\nTr 0.25\n").unwrap().0[0].opacity, 0.75);
     }
 
     #[test]
@@ -157,8 +172,8 @@ mod tests {
     #[allow(clippy::float_cmp)]
     fn the_last_opacity_statement_wins() {
         // Exporters write both, and they disagree.
-        assert_eq!(parse("newmtl a\nd 0.5\nTr 0.0\n").unwrap()[0].opacity, 1.0);
-        assert_eq!(parse("newmtl a\nTr 0.0\nd 0.5\n").unwrap()[0].opacity, 0.5);
+        assert_eq!(parse("newmtl a\nd 0.5\nTr 0.0\n").unwrap().0[0].opacity, 1.0);
+        assert_eq!(parse("newmtl a\nTr 0.0\nd 0.5\n").unwrap().0[0].opacity, 0.5);
     }
 
     #[test]
@@ -166,8 +181,8 @@ mod tests {
     // honest test.
     #[allow(clippy::float_cmp)]
     fn opacity_outside_the_unit_range_is_clamped() {
-        assert_eq!(parse("newmtl a\nd 7\n").unwrap()[0].opacity, 1.0);
-        assert_eq!(parse("newmtl a\nd -1\n").unwrap()[0].opacity, 0.0);
+        assert_eq!(parse("newmtl a\nd 7\n").unwrap().0[0].opacity, 1.0);
+        assert_eq!(parse("newmtl a\nd -1\n").unwrap().0[0].opacity, 0.0);
     }
 
     #[test]
@@ -175,14 +190,14 @@ mod tests {
     // honest test.
     #[allow(clippy::float_cmp)]
     fn a_single_component_colour_means_grey() {
-        assert_eq!(parse("newmtl a\nKd 0.3\n").unwrap()[0].diffuse, Vec3::new(0.3, 0.3, 0.3));
+        assert_eq!(parse("newmtl a\nKd 0.3\n").unwrap().0[0].diffuse, Vec3::new(0.3, 0.3, 0.3));
     }
 
     #[test]
     fn a_spectral_colour_falls_back_instead_of_failing() {
         // The file is otherwise fine; refusing it over a colour space the
         // renderer cannot use helps nobody.
-        let m = parse("newmtl a\nKd spectral ral.rfl 1.0\n").expect("parses");
+        let (m, _) = parse("newmtl a\nKd spectral ral.rfl 1.0\n").expect("parses");
         assert!(m[0].diffuse.x > 0.0);
     }
 
@@ -196,32 +211,34 @@ mod tests {
             ("map_Kd textures/wood.png", "textures/wood.png"),
         ];
         for (line, want) in cases {
-            let m = parse(&format!("newmtl a\n{line}\n")).expect("parses");
-            assert_eq!(m[0].diffuse_map.as_deref(), Some(want), "{line}");
+            let (m, images) = parse(&format!("newmtl a\n{line}\n")).expect("parses");
+            assert_eq!(m[0].diffuse_map, Some(0), "{line}");
+            assert_eq!(images[0].source, ImageSource::Path(want.to_owned()), "{line}");
         }
     }
 
     #[test]
     fn a_path_with_spaces_survives() {
-        let m = parse("newmtl a\nmap_Kd My Textures/wood.png\n").expect("parses");
-        assert_eq!(m[0].diffuse_map.as_deref(), Some("My Textures/wood.png"));
+        let (_, images) = parse("newmtl a\nmap_Kd My Textures/wood.png\n").expect("parses");
+        assert_eq!(images[0].source, ImageSource::Path("My Textures/wood.png".to_owned()));
     }
 
     #[test]
     fn unknown_statements_are_ignored() {
-        let m = parse("newmtl a\nKa 1 1 1\nKe 0 0 0\nNi 1.5\nillum 2\nmap_Bump b.png\nKd 1 0 0\n")
-            .expect("parses");
+        let (m, _) =
+            parse("newmtl a\nKa 1 1 1\nKe 0 0 0\nNi 1.5\nillum 2\nmap_Bump b.png\nKd 1 0 0\n")
+                .expect("parses");
         assert_eq!(m[0].diffuse, Vec3::new(1.0, 0.0, 0.0));
     }
 
     #[test]
     fn a_statement_before_the_first_newmtl_is_ignored() {
-        assert!(parse("Kd 1 0 0\n").expect("parses").is_empty());
+        assert!(parse("Kd 1 0 0\n").expect("parses").0.is_empty());
     }
 
     #[test]
     fn comments_and_blank_lines_are_tolerated() {
-        let m = parse("# library\n\nnewmtl a\r\nKd 1 0 0 # red\r\n").expect("parses");
+        let (m, _) = parse("# library\n\nnewmtl a\r\nKd 1 0 0 # red\r\n").expect("parses");
         assert_eq!(m[0].diffuse, Vec3::new(1.0, 0.0, 0.0));
     }
 
@@ -239,12 +256,12 @@ mod tests {
 
     #[test]
     fn an_empty_library_is_not_an_error() {
-        assert!(parse("").expect("parses").is_empty());
+        assert!(parse("").expect("parses").0.is_empty());
     }
 
     #[test]
     fn a_material_with_no_statements_gets_the_defaults() {
-        let m = parse("newmtl bare\n").expect("parses");
+        let (m, _) = parse("newmtl bare\n").expect("parses");
         assert_eq!(m[0], Material { name: "bare".into(), ..Material::default() });
     }
 }

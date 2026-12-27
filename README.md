@@ -32,7 +32,7 @@ arrives it still will not need to.
 |---|---|---|
 | OBJ | **working** | Geometry, groups, n-gons, negative indices, generated normals |
 | MTL | **working** | Diffuse, specular, shininess, opacity, diffuse map path |
-| glTF 2.0 | planned | The modern interchange format; skinning and PBR materials |
+| glTF 2.0 | **working** | `.gltf` and `.glb`, node hierarchy, sparse accessors, metallic-roughness materials |
 | FBX | **not planned** | See below |
 
 ```rust
@@ -43,11 +43,48 @@ println!("{} triangles in {} meshes", scene.triangle_count(), scene.meshes.len()
 # Ok::<(), mua_assets::AssetError>(())
 ```
 
-**66 tests.**
+**119 tests.**
 
 ```bash
 make test
 ```
+
+### glTF, in detail
+
+glTF 2.0 is a **real specification** with a conformance suite, which changes how
+the parser is written: where the OBJ reader guesses at what exporters meant,
+this one follows the document and says so when a file violates it.
+
+Read: `.gltf` and `.glb`, external / embedded / `data:` buffers, every accessor
+component type with `byteStride` and `normalized`, **sparse accessors**, the
+node hierarchy with both `matrix` and TRS, `TRIANGLES` / `TRIANGLE_STRIP` /
+`TRIANGLE_FAN`, metallic-roughness materials, and images by URI, `data:` URI or
+buffer view.
+
+Decisions worth knowing:
+
+**Nothing is converted.** glTF is right-handed, +Y up, -Z forward, with
+counter-clockwise front faces — and so is this engine. That is the main reason
+glTF fits here better than a format needing a handedness flip: *a conversion you
+cannot see is a conversion you will apply twice.*
+
+**The node hierarchy is flattened.** `Mesh` has no transform, so each node's
+world matrix is baked into its positions, and normals go through the **inverse
+transpose** of the upper 3×3 — not the same matrix once a node has non-uniform
+scale. Squash a sphere on one axis with the wrong matrix and its normals tilt
+the wrong way, which looks like broken lighting rather than broken geometry. A
+flattened scene cannot be re-animated, which is why this is a limitation and not
+a design.
+
+**The container is chosen by content, not extension.** A `.glb` named `.gltf`
+loads, because that mistake is common and the magic number is unambiguous.
+
+**A node cycle is refused.** glTF does not forbid a node being its own
+ancestor and no validator catches it; a recursive walk would never return.
+
+**Normalized integers are scaled.** A UV stored as `u16` either works or
+silently produces coordinates in the thousands. The specification's clamp is
+applied too, so `-32768/32767` is `-1`, not `-1.00003`.
 
 ### OBJ, in detail
 
@@ -109,11 +146,13 @@ part worth having.
 
 ## What it does not do
 
-- **No textures are loaded.** `Material::diffuse_map` is a path; decoding image
-  files is a separate concern, and the renderer has no texture path yet.
-- **No scene graph.** OBJ has no transforms, so there is nothing to build one
-  from. glTF does, and will need `Scene` to grow nodes.
-- **No skinning, animation or PBR materials.** Also glTF's department.
+- **No image decoding yet.** `Material::diffuse_map` indexes `Scene::images`,
+  and an `Image` is either a path or the bytes the file carried. Turning those
+  into pixels is the next piece of work.
+- **No skinning, animation or morph targets.** The data is in the glTF and this
+  reader ignores it; a flattened scene has nowhere to put it.
+- **No scene graph.** glTF's node hierarchy is flattened into world-space
+  meshes at import. `Scene` grows nodes when skinning needs them.
 - **No unsafe code.** `unsafe_code = "forbid"` at the workspace root: parsing
   untrusted files is exactly where it must not appear.
 

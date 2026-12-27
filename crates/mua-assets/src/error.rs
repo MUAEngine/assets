@@ -76,6 +76,13 @@ pub enum AssetError {
         /// What was wrong.
         detail: String,
     },
+    /// The glTF did not conform, or referred to something it does not contain.
+    BadGltf {
+        /// Where, when a line is meaningful.
+        at: Location,
+        /// What was wrong.
+        detail: String,
+    },
     /// The file could not be read.
     Io {
         /// What happened.
@@ -106,6 +113,13 @@ impl std::fmt::Display for AssetError {
                  Expected v, v/vt, v//vn or v/vt/vn."
             ),
             Self::BadJson { at, detail } => write!(f, "{at}: {detail}"),
+            Self::BadGltf { at, detail } => {
+                if at.line == 0 {
+                    write!(f, "glTF: {detail}")
+                } else {
+                    write!(f, "{at}: {detail}")
+                }
+            }
             Self::Io { detail } => write!(f, "could not read the file: {detail}"),
         }
     }
