@@ -15,7 +15,7 @@ draw.
 ## Why this is a separate repository
 
 The engine is **programming-first**: geometry comes from
-[procedural generation](https://github.com/MUAEngine/docs/blob/main/guides/procedural-generation.md),
+[procedural generation](https://github.com/MUAEngine/docs/blob/main/analysis/09-procedural-generation.md),
 and that is the path the core is built around. But "programming-first" is not
 "programming-only" — a terrain generator still needs a rock to scatter, and
 nobody writes a rock as a vertex list.
