@@ -33,6 +33,8 @@ arrives it still will not need to.
 | OBJ | **working** | Geometry, groups, n-gons, negative indices, generated normals |
 | MTL | **working** | Diffuse, specular, shininess, opacity, diffuse map path |
 | glTF 2.0 | **working** | `.gltf` and `.glb`, node hierarchy, sparse accessors, metallic-roughness materials |
+| PNG | **working** | Every colour type and bit depth except interlaced; decoded to 8-bit RGBA |
+| JPEG | **not planned for now** | Thousands of lines for a correct decoder; re-export as PNG |
 | FBX | **not planned** | See below |
 
 ```rust
@@ -43,7 +45,7 @@ println!("{} triangles in {} meshes", scene.triangle_count(), scene.meshes.len()
 # Ok::<(), mua_assets::AssetError>(())
 ```
 
-**119 tests.**
+**149 tests.**
 
 ```bash
 make test
@@ -125,7 +127,41 @@ on the surface, and keying by vertex would give each only the faces on its own
 side — a shading crease down a surface that is actually smooth. On a UV-mapped
 torus that crease runs the whole way round.
 
-### Errors name the line
+### Textures: PNG, decoded here
+
+glTF carries PNG, and PNG is zlib-compressed, so there is no reading textures
+without DEFLATE. Both are in this crate, for the same reason the JSON reader is:
+this is the code that walks over attacker-controlled data, and `unsafe_code =
+"forbid"` plus something a person can read in one sitting is worth more here
+than a few percent of throughput.
+
+| Supported | Not supported |
+|---|---|
+| Colour types 0, 2, 3, 4, 6 | Interlacing (Adam7) — refused **by name** |
+| Bit depths 1, 2, 4, 8, 16 | 16-bit precision (reduced to 8) |
+| All five row filters | Gamma, ICC profiles |
+| `tRNS` transparency | JPEG, WebP, KTX, DDS — each named in the error |
+
+Details that are easy to get wrong, each with a test:
+
+- **The average filter needs a 9-bit intermediate.** `(left + up) / 2` in `u8`
+  wraps and corrupts the row, visibly.
+- **Paeth's tie-breaking order is part of the specification.** Left beats up,
+  up beats up-left. Get it wrong and the image is subtly, survivably wrong.
+- **Scaling a 4-bit sample is a multiply, not a shift.** `0b1111 << 4` is 240 —
+  a white that is not quite white.
+- **An overlapping back-reference must be copied one byte at a time.** Distance
+  1, length 300 is how DEFLATE writes a run; a block copy reads stale bytes.
+- **The zlib checksum is verified.** A PNG whose pixels are subtly corrupt is
+  far harder to diagnose from the image than from a message.
+- **The header is checked before anything is allocated.** Eight bytes can claim
+  four billion pixels a side; the allocation is the attack, not the decoding.
+
+There is a deterministic sweep over 2,000 malformed inputs asserting the
+decompressor never panics and never exceeds its output cap, and a test that
+truncates a real PNG at *every* length.
+
+## Errors name the line
 
 A mesh importer that says "parse failed" and nothing else makes a
 200,000-line OBJ unusable. Every parse error carries a

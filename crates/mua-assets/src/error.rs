@@ -83,6 +83,16 @@ pub enum AssetError {
         /// What was wrong.
         detail: String,
     },
+    /// Compressed data could not be decompressed.
+    BadCompression {
+        /// What was wrong.
+        detail: String,
+    },
+    /// An image could not be decoded.
+    BadImage {
+        /// What was wrong.
+        detail: String,
+    },
     /// The file could not be read.
     Io {
         /// What happened.
@@ -120,6 +130,8 @@ impl std::fmt::Display for AssetError {
                     write!(f, "{at}: {detail}")
                 }
             }
+            Self::BadCompression { detail } => write!(f, "compressed data: {detail}"),
+            Self::BadImage { detail } => write!(f, "image: {detail}"),
             Self::Io { detail } => write!(f, "could not read the file: {detail}"),
         }
     }

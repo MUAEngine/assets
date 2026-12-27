@@ -13,6 +13,8 @@
 //! | **MTL** | **working** | OBJ's companion material format. |
 //! | **glTF 2.0** | **working** | `.gltf` and `.glb`, node hierarchy, sparse accessors, metallic-roughness materials. The modern open standard, and what [non-goal N4] names. |
 //! | FBX | **not planned** — see below | |
+//! | **PNG** | **working** | Textures. Every colour type and bit depth except interlaced. |
+//! | JPEG | not planned for now | Thousands of lines for a correct decoder; re-export as PNG. |
 //! | USD | planned, later | |
 //!
 //! ## On FBX
@@ -54,10 +56,13 @@
 mod base64;
 mod error;
 pub mod gltf;
+pub mod image;
+mod inflate;
 pub mod json;
 mod mesh;
 pub mod mtl;
 pub mod obj;
 
 pub use error::{AssetError, Location};
+pub use image::Texture;
 pub use mesh::{generate_normals_by_position, Image, ImageSource, Material, Mesh, Scene};
