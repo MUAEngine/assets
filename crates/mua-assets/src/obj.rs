@@ -53,6 +53,11 @@ struct Builder {
     /// Maps a file-level corner to an index in the mesh being built.
     seen: HashMap<Corner, u32>,
     mesh: Mesh,
+    /// The OBJ position index each mesh vertex came from.
+    ///
+    /// Kept only to generate normals: two vertices split by a UV seam are the
+    /// same point on the surface, and must end up with the same normal.
+    source: Vec<u32>,
     /// `true` when no face in this mesh supplied a normal, so normals must be
     /// generated once the geometry is complete.
     needs_normals: bool,
@@ -65,6 +70,7 @@ impl Builder {
             material,
             seen: HashMap::new(),
             mesh: Mesh { name, material, ..Mesh::default() },
+            source: Vec::new(),
             needs_normals: false,
         }
     }
@@ -223,6 +229,7 @@ impl Parser {
             m.normals.push(Vec3::ZERO);
             self.current.needs_normals = true;
         }
+        self.current.source.push(c.position);
         self.current.seen.insert(c, index);
         index
     }
@@ -299,7 +306,7 @@ impl Parser {
         let mut meshes = self.finished;
         for (i, b) in meshes.iter_mut().enumerate() {
             if b.needs_normals {
-                generate_normals(&mut b.mesh);
+                generate_normals(&mut b.mesh, &b.source);
             }
             if b.mesh.name.is_empty() {
                 b.mesh.name = format!("mesh{i}");
@@ -309,26 +316,33 @@ impl Parser {
     }
 }
 
-/// Fills in missing normals by averaging the faces that share each vertex.
+/// Fills in missing normals by averaging the faces that meet at each point.
 ///
 /// Area weighting falls out of using the unnormalized cross product: a large
 /// triangle contributes proportionally more than a sliver, which is what makes
 /// the result stable under retriangulation.
-fn generate_normals(mesh: &mut Mesh) {
-    mesh.normals.fill(Vec3::ZERO);
+///
+/// Accumulation is keyed by `source` — the OBJ position index — not by the
+/// mesh's own vertex index. A UV seam splits one point on the surface into two
+/// vertices, and each would otherwise see only the faces on its own side of
+/// the seam, creasing a surface that is actually smooth. On a UV-mapped torus
+/// that crease runs the whole way round.
+fn generate_normals(mesh: &mut Mesh, source: &[u32]) {
+    let mut accumulated: HashMap<u32, Vec3> = HashMap::new();
     for t in mesh.indices.chunks_exact(3) {
         let (a, b, c) = (t[0] as usize, t[1] as usize, t[2] as usize);
         let face =
             (mesh.positions[b] - mesh.positions[a]).cross(mesh.positions[c] - mesh.positions[a]);
         for &i in &[a, b, c] {
-            mesh.normals[i] += face;
+            *accumulated.entry(source[i]).or_insert(Vec3::ZERO) += face;
         }
     }
-    for n in &mut mesh.normals {
+    for (n, point) in mesh.normals.iter_mut().zip(source) {
+        let sum = accumulated.get(point).copied().unwrap_or(Vec3::ZERO);
         // A vertex used only by degenerate triangles, or by none at all, has
         // no defined normal. +Y keeps it unit length so nothing downstream
         // has to special-case it.
-        *n = if n.length_squared() > 1.0e-12 { n.normalize() } else { Vec3::Y };
+        *n = if sum.length_squared() > 1.0e-12 { sum.normalize() } else { Vec3::Y };
     }
 }
 
@@ -504,6 +518,23 @@ mod tests {
         let m = one(text);
         assert_eq!(m.positions.len(), 4, "two triangles over four vertices");
         assert_eq!(m.triangle_count(), 2);
+    }
+
+    #[test]
+    fn a_uv_seam_does_not_create_a_shading_crease() {
+        // The two vertices either side of a seam are the same point on the
+        // surface. Accumulating per *vertex* would give each only the faces on
+        // its own side, creasing a surface that is actually smooth.
+        //
+        // Two triangles forming a flat quad, with the shared corner split by a
+        // seam: both copies must end up with the quad's normal.
+        let text = "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nvt 0 0\nvt 1 1\n\
+                    f 1/1 2/1 3/1\nf 1/1 3/2 4/1\n";
+        let m = one(text);
+        assert_eq!(m.positions.len(), 5, "the seam splits the shared corner");
+        for n in &m.normals {
+            assert!((n.z - 1.0).abs() < 1e-5, "creased at the seam: {n:?}");
+        }
     }
 
     #[test]

@@ -43,7 +43,7 @@ println!("{} triangles in {} meshes", scene.triangle_count(), scene.meshes.len()
 # Ok::<(), mua_assets::AssetError>(())
 ```
 
-**65 tests.**
+**66 tests.**
 
 ```bash
 make test
@@ -79,10 +79,14 @@ UVs and normals in separate arrays indexed independently; GPUs want one
 interleaved vertex buffer. Two corners with the same triple become one vertex,
 and a hard texture seam — one position, two UVs — correctly stays two.
 
-**Missing normals are generated, area-weighted.** Accumulating the
-*unnormalized* cross product per face gives large triangles proportionally more
-influence than slivers, which is what makes the result stable under
-retriangulation.
+**Missing normals are generated, area-weighted, across UV seams.** Accumulating
+the *unnormalized* cross product per face gives large triangles proportionally
+more influence than slivers, which keeps the result stable under
+retriangulation. Accumulation is keyed by the **OBJ position index**, not the
+output vertex index: the two vertices either side of a seam are the same point
+on the surface, and keying by vertex would give each only the faces on its own
+side — a shading crease down a surface that is actually smooth. On a UV-mapped
+torus that crease runs the whole way round.
 
 ### Errors name the line
 
