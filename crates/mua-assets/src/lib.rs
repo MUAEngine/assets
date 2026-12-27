@@ -52,6 +52,7 @@
 //! ```
 
 mod error;
+pub mod json;
 mod mesh;
 pub mod mtl;
 pub mod obj;

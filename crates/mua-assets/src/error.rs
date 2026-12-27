@@ -69,6 +69,13 @@ pub enum AssetError {
         /// The token.
         text: String,
     },
+    /// The JSON was malformed.
+    BadJson {
+        /// Where.
+        at: Location,
+        /// What was wrong.
+        detail: String,
+    },
     /// The file could not be read.
     Io {
         /// What happened.
@@ -98,6 +105,7 @@ impl std::fmt::Display for AssetError {
                 "{at}: '{text}' is not a valid face vertex. \
                  Expected v, v/vt, v//vn or v/vt/vn."
             ),
+            Self::BadJson { at, detail } => write!(f, "{at}: {detail}"),
             Self::Io { detail } => write!(f, "could not read the file: {detail}"),
         }
     }
