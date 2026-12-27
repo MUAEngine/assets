@@ -45,7 +45,7 @@ println!("{} triangles in {} meshes", scene.triangle_count(), scene.meshes.len()
 # Ok::<(), mua_assets::AssetError>(())
 ```
 
-**149 tests.**
+**151 tests.**
 
 ```bash
 make test
@@ -77,6 +77,13 @@ scale. Squash a sphere on one axis with the wrong matrix and its normals tilt
 the wrong way, which looks like broken lighting rather than broken geometry. A
 flattened scene cannot be re-animated, which is why this is a limitation and not
 a design.
+
+**Buffers can come from anywhere.** `gltf::load` reads from the filesystem;
+`gltf::parse_with` takes a closure, so a virtual filesystem, an archive or a
+network cache can answer instead. That entry point exists because the first
+sample to put this crate together with the engine's asset system could load a
+`.glb` and **not** a `.gltf` with an external `.bin` beside it. Neither crate
+was wrong on its own; the seam between them had no door in it.
 
 **The container is chosen by content, not extension.** A `.glb` named `.gltf`
 loads, because that mistake is common and the magic number is unambiguous.

@@ -92,9 +92,33 @@ fn bad(detail: impl Into<String>) -> AssetError {
 ///
 /// Returns the first thing the file asks for that it does not contain.
 pub fn parse(text: &str, binary: Option<&[u8]>) -> Result<Scene, AssetError> {
+    parse_with(text, binary, &mut |uri| {
+        Err(bad(format!("the external file '{uri}' needs load() or parse_with()")))
+    })
+}
+
+/// Parses `.gltf` JSON, resolving external buffers through `read`.
+///
+/// For a caller whose files do not come from the filesystem — a virtual
+/// filesystem, an archive, a network cache. `read` is given the buffer's URI,
+/// percent-decoded, exactly as the file named it.
+///
+/// This exists because the asset system reads through a VFS, and the first
+/// sample to put the two together could load a `.glb` and **not** a `.gltf`
+/// with an external `.bin` beside it. Neither crate was wrong on its own; the
+/// seam between them had no door in it.
+///
+/// # Errors
+///
+/// Returns the first thing the file asks for that cannot be supplied.
+pub fn parse_with(
+    text: &str,
+    binary: Option<&[u8]>,
+    read: &mut dyn FnMut(&str) -> Result<Vec<u8>, AssetError>,
+) -> Result<Scene, AssetError> {
     let root = json::parse(text)?;
-    let mut reader = Gltf { root: &root, buffers: Vec::new(), base: None };
-    reader.resolve_buffers(binary, None)?;
+    let mut reader = Gltf { root: &root, buffers: Vec::new() };
+    reader.resolve_buffers(binary, read)?;
     reader.build()
 }
 
@@ -113,18 +137,16 @@ pub fn load(path: impl AsRef<Path>) -> Result<Scene, AssetError> {
     let dir = path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
 
     let (text, binary) = if bytes.len() >= 4 && read_u32(&bytes, 0) == Some(GLB_MAGIC) {
-        let (json_text, bin) = split_glb(&bytes)?;
-        (json_text, bin)
+        split_glb(&bytes)?
     } else {
         let text =
             String::from_utf8(bytes).map_err(|_| bad("the file is neither GLB nor UTF-8 JSON"))?;
         (text, None)
     };
 
-    let root = json::parse(&text)?;
-    let mut reader = Gltf { root: &root, buffers: Vec::new(), base: Some(dir) };
-    reader.resolve_buffers(binary.as_deref(), reader.base.clone().as_deref())?;
-    reader.build()
+    parse_with(&text, binary.as_deref(), &mut |uri| {
+        std::fs::read(dir.join(uri)).map_err(|e| bad(format!("'{uri}': {e}")))
+    })
 }
 
 fn read_u32(bytes: &[u8], at: usize) -> Option<u32> {
@@ -178,7 +200,6 @@ fn split_glb(bytes: &[u8]) -> Result<(String, Option<Vec<u8>>), AssetError> {
 struct Gltf<'a> {
     root: &'a Json,
     buffers: Vec<Vec<u8>>,
-    base: Option<std::path::PathBuf>,
 }
 
 impl Gltf<'_> {
@@ -190,7 +211,7 @@ impl Gltf<'_> {
     fn resolve_buffers(
         &mut self,
         binary: Option<&[u8]>,
-        dir: Option<&Path>,
+        read: &mut dyn FnMut(&str) -> Result<Vec<u8>, AssetError>,
     ) -> Result<(), AssetError> {
         let declared: Vec<(Option<String>, usize)> = self
             .array("buffers")
@@ -223,17 +244,11 @@ impl Gltf<'_> {
                         .ok_or_else(|| bad(format!("buffer {index} has malformed base64")))?
                 }
                 Some(uri) => {
-                    let dir = dir.ok_or_else(|| {
-                        bad(format!(
-                            "buffer {index} is the external file '{uri}', which needs load()"
-                        ))
-                    })?;
-                    // The decoded name, not the URI: that is what was looked
-                    // for on disk, and "no such file: quad%20data.bin" sends a
-                    // reader hunting for a file with a literal %20 in it.
+                    // The decoded name, not the URI: that is what the caller
+                    // will look for, and "no such file: quad%20data.bin" sends
+                    // a reader hunting for a file with a literal %20 in it.
                     let file = percent_decode(&uri);
-                    std::fs::read(dir.join(&file))
-                        .map_err(|e| bad(format!("buffer {index} ('{file}'): {e}")))?
+                    read(&file).map_err(|e| bad(format!("buffer {index} ('{file}'): {e}")))?
                 }
             };
             if byte_length > 0 && data.len() < byte_length {
@@ -1071,7 +1086,43 @@ mod tests {
         );
         let e = parse(&text, None).unwrap_err();
         assert!(e.to_string().contains("geometry.bin"), "{e}");
-        assert!(e.to_string().contains("load()"), "{e}");
+        assert!(e.to_string().contains("parse_with()"), "{e}");
+    }
+
+    #[test]
+    fn parse_with_resolves_external_buffers_through_the_caller() {
+        // What the VFS needs: the same file, with the buffer supplied by
+        // whoever owns the content.
+        let text = minimal("").replace(
+            r#""uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA""#,
+            r#""uri": "geometry.bin""#,
+        );
+        let mut asked: Vec<String> = Vec::new();
+        let scene = parse_with(&text, None, &mut |uri| {
+            asked.push(uri.to_owned());
+            // Three vertices: (0,0,0), (1,0,0), (0,1,0).
+            let mut bytes = vec![0_u8; 36];
+            bytes[12..16].copy_from_slice(&1.0_f32.to_le_bytes());
+            bytes[28..32].copy_from_slice(&1.0_f32.to_le_bytes());
+            Ok(bytes)
+        })
+        .expect("parses");
+        assert_eq!(asked, ["geometry.bin"], "the caller is asked for exactly what the file names");
+        assert_eq!(scene.meshes[0].positions[1], Vec3::X);
+    }
+
+    #[test]
+    fn parse_with_reports_what_the_caller_could_not_supply() {
+        let text = minimal("").replace(
+            r#""uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA""#,
+            r#""uri": "geometry.bin""#,
+        );
+        let e = parse_with(&text, None, &mut |uri| {
+            Err(AssetError::Io { detail: format!("no such mount for '{uri}'") })
+        })
+        .unwrap_err();
+        assert!(e.to_string().contains("geometry.bin"), "{e}");
+        assert!(e.to_string().contains("no such mount"), "{e}");
     }
 
     #[test]
