@@ -1,0 +1,10 @@
+# MUA Engine test asset.
+# Author: Maifee Ul Asad
+newmtl red
+Kd 0.8 0.2 0.2
+Ks 0.3 0.3 0.3
+Ns 16
+
+newmtl blue
+Kd 0.2 0.3 0.9
+d 1.0
