@@ -54,6 +54,7 @@
 //! ```
 
 pub mod anim;
+pub mod audio;
 mod base64;
 mod error;
 pub mod gltf;
@@ -63,6 +64,7 @@ pub mod json;
 mod mesh;
 pub mod mtl;
 pub mod obj;
+pub mod ogg;
 pub mod wav;
 
 pub use anim::{Channel, Clip, Interpolation};

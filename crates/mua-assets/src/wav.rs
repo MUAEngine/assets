@@ -26,7 +26,9 @@
 //!
 //! Compressed WAV — ADPCM, µ-law, anything with a codec behind it — is
 //! refused by name rather than decoded into noise. Vorbis and MP3 are whole
-//! decoders and belong in their own module when they arrive.
+//! decoders and belong in their own module when they arrive; see
+//! [`crate::audio::decode`], which routes a file to whichever reader its
+//! bytes call for and says plainly when the codec is not written yet.
 
 use crate::error::AssetError;
 
