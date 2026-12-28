@@ -93,6 +93,11 @@ pub enum AssetError {
         /// What was wrong.
         detail: String,
     },
+    /// Audio could not be decoded.
+    BadAudio {
+        /// What was wrong.
+        detail: String,
+    },
     /// The file could not be read.
     Io {
         /// What happened.
@@ -132,6 +137,7 @@ impl std::fmt::Display for AssetError {
             }
             Self::BadCompression { detail } => write!(f, "compressed data: {detail}"),
             Self::BadImage { detail } => write!(f, "image: {detail}"),
+            Self::BadAudio { detail } => write!(f, "audio: {detail}"),
             Self::Io { detail } => write!(f, "could not read the file: {detail}"),
         }
     }

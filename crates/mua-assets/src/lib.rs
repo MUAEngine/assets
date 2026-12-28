@@ -62,7 +62,9 @@ pub mod json;
 mod mesh;
 pub mod mtl;
 pub mod obj;
+pub mod wav;
 
 pub use error::{AssetError, Location};
 pub use image::Texture;
 pub use mesh::{generate_normals_by_position, Image, ImageSource, Material, Mesh, Node, Scene};
+pub use wav::Audio;
