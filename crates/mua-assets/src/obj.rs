@@ -330,7 +330,9 @@ impl Parser {
             images: self.images,
             nodes,
             roots,
-            // OBJ has no animation; the format predates the idea.
+            // OBJ has neither skinning nor animation; the format predates
+            // both ideas.
+            skins: Vec::new(),
             animations: Vec::new(),
         }
     }

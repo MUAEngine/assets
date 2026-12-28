@@ -72,6 +72,16 @@ pub struct Mesh {
     pub indices: Vec<u32>,
     /// Index into [`Scene::materials`], if the mesh named one.
     pub material: Option<usize>,
+    /// Four joint indices per vertex, into the skin's joint list.
+    ///
+    /// Empty for a mesh with no skin, which is almost all of them. Kept
+    /// separate from the positions rather than interleaved, because the
+    /// renderer's vertex format carries neither and
+    /// [ADR-0014](https://github.com/MUAEngine/docs/blob/main/adr/0014-cpu-skinning.md)
+    /// says why.
+    pub joints: Vec<[u16; 4]>,
+    /// Four weights per vertex, parallel to [`Mesh::joints`].
+    pub weights: Vec<[f32; 4]>,
 }
 
 impl Mesh {
@@ -172,6 +182,31 @@ pub struct Image {
     pub source: ImageSource,
 }
 
+/// A joint the scene does not contain.
+///
+/// A file may define a skeleton whose joints no scene reaches. The joint is
+/// kept in place rather than removed, because removing it would renumber every
+/// joint after it and silently re-bind the mesh to the wrong bones.
+pub const JOINT_NOT_IMPORTED: usize = usize::MAX;
+
+/// A skeleton: which nodes are joints, and how each one undoes the bind pose.
+///
+/// A skin is **not** a hierarchy of its own. Its joints are ordinary nodes in
+/// the scene, so animating them is animating the scene, and there is one place
+/// a character's pose lives rather than two.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Skin {
+    /// Name, from the file.
+    pub name: String,
+    /// Indices into [`Scene::nodes`], in the order a mesh's joint indices use.
+    pub joints: Vec<usize>,
+    /// One matrix per joint, taking a vertex from model space into that
+    /// joint's space at bind time.
+    ///
+    /// The specification allows these to be absent, meaning identity.
+    pub inverse_bind: Vec<Mat4>,
+}
+
 /// A node in an imported hierarchy.
 ///
 /// Carries its transform **relative to its parent**, and the meshes it draws.
@@ -193,6 +228,8 @@ pub struct Node {
     pub parent: Option<usize>,
     /// Indices into [`Scene::nodes`].
     pub children: Vec<usize>,
+    /// The skin this node's meshes are deformed by, if any.
+    pub skin: Option<usize>,
     /// Indices into [`Scene::meshes`] this node draws.
     pub meshes: Vec<usize>,
 }
@@ -200,6 +237,7 @@ pub struct Node {
 impl Default for Node {
     fn default() -> Self {
         Self {
+            skin: None,
             name: String::new(),
             local: Mat4::IDENTITY,
             parent: None,
@@ -228,6 +266,8 @@ pub struct Scene {
     pub nodes: Vec<Node>,
     /// Indices into [`Scene::nodes`] with no parent.
     pub roots: Vec<usize>,
+    /// Skins the file carried, in file order.
+    pub skins: Vec<Skin>,
     /// Animations the file carried, in file order.
     ///
     /// Channels index [`Scene::nodes`], so a clip is only meaningful against
@@ -464,6 +504,7 @@ mod tests {
             uvs: vec![Vec2::ZERO; 3],
             indices: vec![0, 1, 2],
             material: None,
+            ..Mesh::default()
         }
     }
 
@@ -651,6 +692,7 @@ mod tests {
                 uvs: vec![Vec2::ZERO],
                 indices: Vec::new(),
                 material: None,
+                ..Mesh::default()
             }],
             nodes: vec![
                 Node {

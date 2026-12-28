@@ -54,7 +54,7 @@ use crate::anim::{Channel, Clip, Interpolation, Path as AnimPath};
 use crate::base64;
 use crate::error::{AssetError, Location};
 use crate::json::{self, Json};
-use crate::mesh::{Image, ImageSource, Material, Mesh, Node, Scene};
+use crate::mesh::{Image, ImageSource, Material, Mesh, Node, Scene, Skin};
 
 /// glTF component types, as the specification numbers them.
 const BYTE: usize = 5120;
@@ -386,6 +386,50 @@ impl Gltf<'_> {
     }
 
     /// The bytes of a buffer view, and its stride if it declares one.
+    /// Reads the skins: which nodes are joints, and the bind-pose inverses.
+    fn skins(&self) -> Result<Vec<Skin>, AssetError> {
+        let mut skins = Vec::new();
+        for skin in self.array("skins") {
+            let name = skin.get("name").and_then(Json::as_str).unwrap_or("").to_owned();
+            let joints: Vec<usize> = skin
+                .get("joints")
+                .and_then(Json::as_array)
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(Json::as_index)
+                .collect();
+
+            let inverse_bind = match skin.get("inverseBindMatrices").and_then(Json::as_index) {
+                Some(accessor) => {
+                    let (values, components) = self.accessor_floats(accessor)?;
+                    if components != 16 {
+                        return Err(bad(format!("skin '{name}': inverseBindMatrices is not MAT4")));
+                    }
+                    values
+                        .chunks_exact(16)
+                        .map(|m| {
+                            // Column-major in the file and in this engine, so
+                            // the columns map straight across.
+                            Mat4::from_cols(
+                                Vec4::new(m[0], m[1], m[2], m[3]),
+                                Vec4::new(m[4], m[5], m[6], m[7]),
+                                Vec4::new(m[8], m[9], m[10], m[11]),
+                                Vec4::new(m[12], m[13], m[14], m[15]),
+                            )
+                        })
+                        .collect()
+                }
+                // The specification allows them to be absent, meaning the
+                // bind pose is the identity — a skeleton authored at the
+                // origin.
+                None => vec![Mat4::IDENTITY; joints.len()],
+            };
+
+            skins.push(Skin { name, joints, inverse_bind });
+        }
+        Ok(skins)
+    }
+
     /// Reads every animation the file carries.
     ///
     /// A channel whose sampler, node or accessor does not resolve is skipped
@@ -483,7 +527,8 @@ impl Gltf<'_> {
     fn build(&self) -> Result<Scene, AssetError> {
         let (materials, images) = self.materials()?;
         let animations = self.animations()?;
-        let mut scene = Scene { materials, images, animations, ..Scene::default() };
+        let skins = self.skins()?;
+        let mut scene = Scene { materials, images, skins, animations, ..Scene::default() };
 
         // Walk the default scene's roots. A file with no `scenes` is legal and
         // means "no renderable scene", not "an error" — the meshes are still
@@ -505,6 +550,15 @@ impl Gltf<'_> {
             let node = self.walk_node(root, None, 0, &mut scene, &mut mapping)?;
             if let Some(node) = node {
                 scene.roots.push(node);
+            }
+        }
+
+        // A skin's joints are file node indices; the scene's are the walk's.
+        // Translating them here rather than in the reader keeps the reader
+        // ignorant of an ordering that does not exist until the walk is done.
+        for skin in &mut scene.skins {
+            for joint in &mut skin.joints {
+                *joint = mapping.get(joint).copied().unwrap_or(crate::mesh::JOINT_NOT_IMPORTED);
             }
         }
         Ok(scene)
@@ -535,7 +589,8 @@ impl Gltf<'_> {
 
         let here = scene.nodes.len();
         mapping.insert(index, here);
-        scene.nodes.push(Node { name: name.clone(), local, parent, ..Node::default() });
+        let skin = node.get("skin").and_then(Json::as_index);
+        scene.nodes.push(Node { name: name.clone(), local, parent, skin, ..Node::default() });
 
         if let Some(mesh_index) = node.get("mesh").and_then(Json::as_index) {
             let first = scene.meshes.len();
@@ -635,6 +690,20 @@ impl Gltf<'_> {
                 None => None,
             };
 
+            // Skinning attributes. Absent for almost every mesh, which is why
+            // they live beside the positions rather than inside the vertex
+            // format every draw in the engine shares (ADR-0014).
+            let joint_indices =
+                match attributes.and_then(|a| a.get("JOINTS_0")).and_then(Json::as_index) {
+                    Some(a) => Some(self.accessor_floats(a)?),
+                    None => None,
+                };
+            let joint_weights =
+                match attributes.and_then(|a| a.get("WEIGHTS_0")).and_then(Json::as_index) {
+                    Some(a) => Some(self.accessor_floats(a)?),
+                    None => None,
+                };
+
             let indices = match primitive.get("indices").and_then(Json::as_index) {
                 Some(a) => self.index_values(a)?,
                 // Without an index accessor the vertices are drawn in order.
@@ -662,24 +731,12 @@ impl Gltf<'_> {
                 uvs: Vec::with_capacity(vertex_count),
                 indices: triangles,
                 material: primitive.get("material").and_then(Json::as_index),
+                joints: Vec::new(),
+                weights: Vec::new(),
             };
-            for i in 0..vertex_count {
-                // Node-local, deliberately: the node's transform places it, and
-                // baking it here is what destroys the hierarchy.
-                out.positions.push(Vec3::new(
-                    positions[i * 3],
-                    positions[i * 3 + 1],
-                    positions[i * 3 + 2],
-                ));
-                let n = normals.as_ref().map_or(Vec3::ZERO, |values| {
-                    Vec3::new(values[i * 3], values[i * 3 + 1], values[i * 3 + 2])
-                });
-                out.normals.push(n);
-                out.uvs.push(
-                    uvs.as_ref()
-                        .map_or(Vec2::ZERO, |values| Vec2::new(values[i * 2], values[i * 2 + 1])),
-                );
-            }
+
+            fill_skinning(&mut out, vertex_count, joint_indices.as_ref(), joint_weights.as_ref());
+            fill_vertices(&mut out, vertex_count, &positions, normals.as_deref(), uvs.as_deref());
             if normals.is_none() {
                 crate::mesh::generate_normals_by_position(&mut out);
             }
@@ -768,6 +825,69 @@ impl Gltf<'_> {
             materials.push(out);
         }
         Ok((materials, images))
+    }
+}
+
+/// Copies a primitive's positions, normals and UVs onto the mesh.
+///
+/// Node-local, deliberately: the node's transform places the mesh, and baking
+/// it in here is what destroys the hierarchy.
+fn fill_vertices(
+    out: &mut Mesh,
+    vertex_count: usize,
+    positions: &[f32],
+    normals: Option<&[f32]>,
+    uvs: Option<&[f32]>,
+) {
+    for i in 0..vertex_count {
+        out.positions.push(Vec3::new(positions[i * 3], positions[i * 3 + 1], positions[i * 3 + 2]));
+        out.normals.push(normals.map_or(Vec3::ZERO, |values| {
+            Vec3::new(values[i * 3], values[i * 3 + 1], values[i * 3 + 2])
+        }));
+        out.uvs.push(uvs.map_or(Vec2::ZERO, |values| Vec2::new(values[i * 2], values[i * 2 + 1])));
+    }
+}
+
+/// Copies a primitive's joint indices and weights onto the mesh.
+///
+/// Both or neither: joints without weights cannot be blended, and weights
+/// without joints have nothing to blend between.
+fn fill_skinning(
+    out: &mut Mesh,
+    vertex_count: usize,
+    joint_indices: Option<&(Vec<f32>, usize)>,
+    joint_weights: Option<&(Vec<f32>, usize)>,
+) {
+    let (Some((joints, jc)), Some((weights, wc))) = (joint_indices, joint_weights) else {
+        return;
+    };
+    if *jc != 4 || *wc != 4 {
+        return;
+    }
+    out.joints.reserve(vertex_count);
+    out.weights.reserve(vertex_count);
+
+    for i in 0..vertex_count {
+        let j = i * 4;
+        out.joints.push([
+            joints[j] as u16,
+            joints[j + 1] as u16,
+            joints[j + 2] as u16,
+            joints[j + 3] as u16,
+        ]);
+        // Normalized on the way in. The specification says weights sum to one
+        // and exporters round; a mesh whose weights sum to 0.98 shrinks by two
+        // percent wherever it bends, which reads as a modelling bug rather
+        // than an importer one.
+        let raw = [weights[j], weights[j + 1], weights[j + 2], weights[j + 3]];
+        let total: f32 = raw.iter().sum();
+        out.weights.push(if total > 1.0e-6 {
+            [raw[0] / total, raw[1] / total, raw[2] / total, raw[3] / total]
+        } else {
+            // All-zero weights would collapse the vertex onto the origin.
+            // Bound rigidly to its first joint is wrong in a way you can see.
+            [1.0, 0.0, 0.0, 0.0]
+        });
     }
 }
 

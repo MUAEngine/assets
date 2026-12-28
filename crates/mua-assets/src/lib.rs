@@ -68,5 +68,8 @@ pub mod wav;
 pub use anim::{Channel, Clip, Interpolation};
 pub use error::{AssetError, Location};
 pub use image::Texture;
-pub use mesh::{generate_normals_by_position, Image, ImageSource, Material, Mesh, Node, Scene};
+pub use mesh::{
+    generate_normals_by_position, Image, ImageSource, Material, Mesh, Node, Scene, Skin,
+    JOINT_NOT_IMPORTED,
+};
 pub use wav::Audio;
