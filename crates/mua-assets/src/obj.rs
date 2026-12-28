@@ -324,7 +324,15 @@ impl Parser {
             .map(|(i, mesh)| Node { name: mesh.name.clone(), meshes: vec![i], ..Node::default() })
             .collect();
         let roots = (0..nodes.len()).collect();
-        Scene { meshes, materials: self.materials, images: self.images, nodes, roots }
+        Scene {
+            meshes,
+            materials: self.materials,
+            images: self.images,
+            nodes,
+            roots,
+            // OBJ has no animation; the format predates the idea.
+            animations: Vec::new(),
+        }
     }
 }
 

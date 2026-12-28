@@ -53,6 +53,7 @@
 //! assert_eq!(scene.meshes[0].normals.len(), 3);
 //! ```
 
+pub mod anim;
 mod base64;
 mod error;
 pub mod gltf;
@@ -64,6 +65,7 @@ pub mod mtl;
 pub mod obj;
 pub mod wav;
 
+pub use anim::{Channel, Clip, Interpolation};
 pub use error::{AssetError, Location};
 pub use image::Texture;
 pub use mesh::{generate_normals_by_position, Image, ImageSource, Material, Mesh, Node, Scene};

@@ -24,7 +24,8 @@
 //! | Metallic-roughness materials, base-colour texture | yes |
 //! | Images by URI, `data:` URI or buffer view | yes, undecoded |
 //! | Points and lines | skipped — the RHI draws triangles |
-//! | Skinning, animation, morph targets, cameras, lights | ignored |
+//! | Animation | **imported** — translation, rotation and scale channels |
+//! | Skinning, morph targets, cameras, lights | ignored |
 //!
 //! # Conventions
 //!
@@ -49,6 +50,7 @@ use std::path::Path;
 
 use mua_math::{Mat4, Quat, Vec2, Vec3, Vec4};
 
+use crate::anim::{Channel, Clip, Interpolation, Path as AnimPath};
 use crate::base64;
 use crate::error::{AssetError, Location};
 use crate::json::{self, Json};
@@ -384,6 +386,70 @@ impl Gltf<'_> {
     }
 
     /// The bytes of a buffer view, and its stride if it declares one.
+    /// Reads every animation the file carries.
+    ///
+    /// A channel whose sampler, node or accessor does not resolve is skipped
+    /// rather than failing the import: a file with one broken channel still
+    /// has a model in it, and refusing the whole thing to protect a limb that
+    /// will not move is the wrong trade.
+    fn animations(&self) -> Result<Vec<Clip>, AssetError> {
+        let mut clips = Vec::new();
+        for animation in self.array("animations") {
+            let name = animation.get("name").and_then(Json::as_str).unwrap_or("").to_owned();
+            let samplers = animation.get("samplers").and_then(Json::as_array).unwrap_or(&[]);
+            let mut channels = Vec::new();
+
+            for channel in animation.get("channels").and_then(Json::as_array).unwrap_or(&[]) {
+                let Some(sampler_index) = channel.get("sampler").and_then(Json::as_index) else {
+                    continue;
+                };
+                let Some(sampler) = samplers.get(sampler_index) else { continue };
+                let Some(target) = channel.get("target") else { continue };
+                let Some(node) = target.get("node").and_then(Json::as_index) else {
+                    // A channel with no node targets nothing. The
+                    // specification allows it, for a file that declares an
+                    // animation it does not apply.
+                    continue;
+                };
+                let path = match target.get("path").and_then(Json::as_str) {
+                    Some("translation") => AnimPath::Translation,
+                    Some("rotation") => AnimPath::Rotation,
+                    Some("scale") => AnimPath::Scale,
+                    // `weights` drives morph targets, which nothing here can
+                    // apply. Skipped rather than refused.
+                    _ => continue,
+                };
+                let interpolation = match sampler.get("interpolation").and_then(Json::as_str) {
+                    Some("STEP") => Interpolation::Step,
+                    Some("CUBICSPLINE") => Interpolation::CubicSpline,
+                    // LINEAR is the default when the key is absent.
+                    _ => Interpolation::Linear,
+                };
+
+                let (Some(input), Some(output)) = (
+                    sampler.get("input").and_then(Json::as_index),
+                    sampler.get("output").and_then(Json::as_index),
+                ) else {
+                    continue;
+                };
+                let (times, _) = self.accessor_floats(input)?;
+                let (values, _) = self.accessor_floats(output)?;
+
+                let channel = Channel { node, path, interpolation, times, values };
+                // A channel that cannot produce a value is worse than no
+                // channel: it would hold a node at a value it never had.
+                if !channel.is_empty() {
+                    channels.push(channel);
+                }
+            }
+
+            if !channels.is_empty() {
+                clips.push(Clip { name, channels });
+            }
+        }
+        Ok(clips)
+    }
+
     fn buffer_view(&self, index: usize) -> Result<(&[u8], Option<usize>), AssetError> {
         let view = self
             .array("bufferViews")
@@ -416,7 +482,8 @@ impl Gltf<'_> {
 
     fn build(&self) -> Result<Scene, AssetError> {
         let (materials, images) = self.materials()?;
-        let mut scene = Scene { materials, images, ..Scene::default() };
+        let animations = self.animations()?;
+        let mut scene = Scene { materials, images, animations, ..Scene::default() };
 
         // Walk the default scene's roots. A file with no `scenes` is legal and
         // means "no renderable scene", not "an error" — the meshes are still

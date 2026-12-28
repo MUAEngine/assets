@@ -228,6 +228,11 @@ pub struct Scene {
     pub nodes: Vec<Node>,
     /// Indices into [`Scene::nodes`] with no parent.
     pub roots: Vec<usize>,
+    /// Animations the file carried, in file order.
+    ///
+    /// Channels index [`Scene::nodes`], so a clip is only meaningful against
+    /// the scene it was imported with.
+    pub animations: Vec<crate::anim::Clip>,
 }
 
 impl Scene {
