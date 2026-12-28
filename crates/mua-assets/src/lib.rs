@@ -65,4 +65,4 @@ pub mod obj;
 
 pub use error::{AssetError, Location};
 pub use image::Texture;
-pub use mesh::{generate_normals_by_position, Image, ImageSource, Material, Mesh, Scene};
+pub use mesh::{generate_normals_by_position, Image, ImageSource, Material, Mesh, Node, Scene};
