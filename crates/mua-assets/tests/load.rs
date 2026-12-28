@@ -83,6 +83,19 @@ use mua_assets::{gltf, ImageSource};
 /// (1,2,3) and scales by 2, with a second child rotated a quarter turn.
 fn check_quad(scene: &mua_assets::Scene) {
     assert_eq!(scene.validate(), None);
+
+    // The hierarchy must be there: a parent that places two children, which is
+    // what the fixture describes and what an importer that bakes transforms
+    // into vertices would have thrown away.
+    assert_eq!(scene.roots.len(), 1, "one root");
+    assert_eq!(scene.nodes.len(), 3, "a parent and two children");
+    assert_eq!(scene.nodes[scene.roots[0]].children.len(), 2);
+
+    // Everything below is about placement, so it is checked on a flattened
+    // copy — the same operation the renderer's lowering pass does per frame.
+    let mut scene = scene.clone();
+    scene.flatten();
+    let scene = &scene;
     assert_eq!(scene.meshes.len(), 2, "two nodes share one mesh");
     assert_eq!(scene.triangle_count(), 4);
     assert_eq!(scene.materials.len(), 1);

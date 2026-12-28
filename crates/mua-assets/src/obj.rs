@@ -33,7 +33,7 @@ use std::path::Path;
 use mua_math::{Vec2, Vec3};
 
 use crate::error::{AssetError, Location};
-use crate::mesh::{Image, Mesh, Scene};
+use crate::mesh::{Image, Mesh, Node, Scene};
 use crate::mtl;
 
 /// A face vertex, as written in the file: the triple that identifies one
@@ -314,11 +314,17 @@ impl Parser {
                 b.mesh.name = format!("mesh{i}");
             }
         }
-        Scene {
-            meshes: meshes.into_iter().map(|b| b.mesh).collect(),
-            materials: self.materials,
-            images: self.images,
-        }
+        let meshes: Vec<Mesh> = meshes.into_iter().map(|b| b.mesh).collect();
+        // OBJ has no hierarchy, so each mesh becomes a root node with an
+        // identity transform. Uniformity is the point: a consumer never has to
+        // ask whether this format produced nodes.
+        let nodes: Vec<Node> = meshes
+            .iter()
+            .enumerate()
+            .map(|(i, mesh)| Node { name: mesh.name.clone(), meshes: vec![i], ..Node::default() })
+            .collect();
+        let roots = (0..nodes.len()).collect();
+        Scene { meshes, materials: self.materials, images: self.images, nodes, roots }
     }
 }
 

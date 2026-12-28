@@ -5,7 +5,7 @@
 
 //! What an import produces.
 
-use mua_math::{Vec2, Vec3};
+use mua_math::{Mat4, Vec2, Vec3};
 
 /// A surface appearance.
 ///
@@ -172,6 +172,43 @@ pub struct Image {
     pub source: ImageSource,
 }
 
+/// A node in an imported hierarchy.
+///
+/// Carries its transform **relative to its parent**, and the meshes it draws.
+/// A format with no hierarchy — OBJ — still produces one node per mesh with an
+/// identity transform, so every importer yields the same shape and no consumer
+/// needs two code paths.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Node {
+    /// Name, from the file.
+    pub name: String,
+    /// Transform relative to the parent.
+    ///
+    /// A matrix rather than translation/rotation/scale, because that is what
+    /// glTF may have written and decomposing it is lossy for shear. Authoring
+    /// tools decompose when a human edits it; an importer should not lose
+    /// information on the way in.
+    pub local: Mat4,
+    /// Index into [`Scene::nodes`], or `None` for a root.
+    pub parent: Option<usize>,
+    /// Indices into [`Scene::nodes`].
+    pub children: Vec<usize>,
+    /// Indices into [`Scene::meshes`] this node draws.
+    pub meshes: Vec<usize>,
+}
+
+impl Default for Node {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            local: Mat4::IDENTITY,
+            parent: None,
+            children: Vec::new(),
+            meshes: Vec::new(),
+        }
+    }
+}
+
 /// Everything one file contained.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Scene {
@@ -181,6 +218,16 @@ pub struct Scene {
     pub materials: Vec<Material>,
     /// Images referenced by the materials.
     pub images: Vec<Image>,
+    /// The node hierarchy, in file order.
+    ///
+    /// **Meshes are in node-local space**, not world space. Baking the
+    /// hierarchy into vertices at import is the one thing an importer must not
+    /// do: it is exactly the structure animation drives and an editor edits.
+    /// [`Scene::flatten`] bakes it when a caller genuinely wants a static
+    /// snapshot.
+    pub nodes: Vec<Node>,
+    /// Indices into [`Scene::nodes`] with no parent.
+    pub roots: Vec<usize>,
 }
 
 impl Scene {
@@ -194,6 +241,84 @@ impl Scene {
     #[must_use]
     pub fn triangle_count(&self) -> usize {
         self.meshes.iter().map(Mesh::triangle_count).sum()
+    }
+
+    /// The world transform of a node, by walking up to its root.
+    ///
+    /// `None` when the index does not exist, or when the hierarchy contains a
+    /// cycle — which a malformed file can describe and which would otherwise
+    /// loop forever.
+    #[must_use]
+    pub fn world_transform(&self, node: usize) -> Option<Mat4> {
+        let mut chain = Vec::new();
+        let mut current = Some(node);
+        let mut guard = 0;
+        while let Some(index) = current {
+            if guard > self.nodes.len() {
+                return None;
+            }
+            guard += 1;
+            let node = self.nodes.get(index)?;
+            chain.push(node.local);
+            current = node.parent;
+        }
+        // Root first, so each child multiplies on the right.
+        Some(chain.iter().rev().fold(Mat4::IDENTITY, |acc, local| acc.mul_mat4(local)))
+    }
+
+    /// Bakes the hierarchy into the meshes and discards it.
+    ///
+    /// Afterwards every mesh is in world space and the scene has one identity
+    /// node per mesh. For a static prop that is what a renderer wants; for
+    /// anything animated it throws away the structure the animation drives,
+    /// which is why it is a method and not what the importer does.
+    ///
+    /// A mesh drawn by two nodes is **duplicated**, because after flattening
+    /// there is no other way to place it twice.
+    pub fn flatten(&mut self) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let mut meshes: Vec<Mesh> = Vec::with_capacity(self.meshes.len());
+        for index in 0..self.nodes.len() {
+            let Some(world) = self.world_transform(index) else {
+                continue;
+            };
+            let normal_basis = normal_matrix(&world);
+            for &mesh_index in &self.nodes[index].meshes {
+                let Some(mesh) = self.meshes.get(mesh_index) else {
+                    continue;
+                };
+                let mut copy = mesh.clone();
+                for p in &mut copy.positions {
+                    *p = world.transform_point3(*p);
+                }
+                for n in &mut copy.normals {
+                    let transformed = Vec3::new(
+                        normal_basis[0][0] * n.x
+                            + normal_basis[1][0] * n.y
+                            + normal_basis[2][0] * n.z,
+                        normal_basis[0][1] * n.x
+                            + normal_basis[1][1] * n.y
+                            + normal_basis[2][1] * n.z,
+                        normal_basis[0][2] * n.x
+                            + normal_basis[1][2] * n.y
+                            + normal_basis[2][2] * n.z,
+                    );
+                    *n = if transformed.length_squared() > 1.0e-12 {
+                        transformed.normalize()
+                    } else {
+                        Vec3::Y
+                    };
+                }
+                meshes.push(copy);
+            }
+        }
+        self.meshes = meshes;
+        self.nodes = (0..self.meshes.len())
+            .map(|i| Node { name: self.meshes[i].name.clone(), meshes: vec![i], ..Node::default() })
+            .collect();
+        self.roots = (0..self.nodes.len()).collect();
     }
 
     /// Bounds across every mesh.
@@ -279,6 +404,47 @@ pub fn generate_normals_by_position(mesh: &mut Mesh) {
         let sum = accumulated.get(&key(mesh.positions[i])).copied().unwrap_or(Vec3::ZERO);
         *n = if sum.length_squared() > 1.0e-12 { sum.normalize() } else { Vec3::Y };
     }
+}
+
+/// Inverse transpose of a matrix's upper 3×3, for transforming normals.
+///
+/// Non-uniform scale is why this is not the matrix itself: squash a sphere on
+/// one axis with the basis and its normals tilt the wrong way, which reads as
+/// broken lighting rather than broken geometry. A singular basis falls back to
+/// the identity rather than producing `NaN`.
+fn normal_matrix(m: &Mat4) -> [[f32; 3]; 3] {
+    let c = m.to_cols_array();
+    let basis = [[c[0], c[1], c[2]], [c[4], c[5], c[6]], [c[8], c[9], c[10]]];
+    let cofactor = [
+        [
+            basis[1][1] * basis[2][2] - basis[1][2] * basis[2][1],
+            basis[1][2] * basis[2][0] - basis[1][0] * basis[2][2],
+            basis[1][0] * basis[2][1] - basis[1][1] * basis[2][0],
+        ],
+        [
+            basis[0][2] * basis[2][1] - basis[0][1] * basis[2][2],
+            basis[0][0] * basis[2][2] - basis[0][2] * basis[2][0],
+            basis[0][1] * basis[2][0] - basis[0][0] * basis[2][1],
+        ],
+        [
+            basis[0][1] * basis[1][2] - basis[0][2] * basis[1][1],
+            basis[0][2] * basis[1][0] - basis[0][0] * basis[1][2],
+            basis[0][0] * basis[1][1] - basis[0][1] * basis[1][0],
+        ],
+    ];
+    let det =
+        basis[0][0] * cofactor[0][0] + basis[0][1] * cofactor[0][1] + basis[0][2] * cofactor[0][2];
+    if det.abs() < 1.0e-12 {
+        return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    }
+    let inv = 1.0 / det;
+    let mut out = [[0.0_f32; 3]; 3];
+    for c in 0..3 {
+        for r in 0..3 {
+            out[c][r] = cofactor[c][r] * inv;
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -431,5 +597,108 @@ mod tests {
         let (lo, hi) = s.bounds().unwrap();
         assert!(lo.x < 0.5 && hi.x > 100.0, "{lo:?} {hi:?}");
         assert_eq!(s.triangle_count(), 2);
+    }
+    #[test]
+    fn a_world_transform_composes_up_the_chain() {
+        let scene = Scene {
+            nodes: vec![
+                Node {
+                    name: "root".into(),
+                    local: Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0)),
+                    children: vec![1],
+                    ..Node::default()
+                },
+                Node {
+                    name: "child".into(),
+                    local: Mat4::from_translation(Vec3::new(0.0, 5.0, 0.0)),
+                    parent: Some(0),
+                    ..Node::default()
+                },
+            ],
+            roots: vec![0],
+            ..Scene::default()
+        };
+        let world = scene.world_transform(1).expect("a transform");
+        assert_eq!(world.transform_point3(Vec3::ZERO), Vec3::new(10.0, 5.0, 0.0));
+        assert_eq!(scene.world_transform(9), None, "an index that does not exist");
+    }
+
+    #[test]
+    fn a_cycle_in_the_hierarchy_is_refused_rather_than_looping_forever() {
+        // A malformed file can describe one, and walking it would never return.
+        let scene = Scene {
+            nodes: vec![
+                Node { parent: Some(1), ..Node::default() },
+                Node { parent: Some(0), ..Node::default() },
+            ],
+            ..Scene::default()
+        };
+        assert_eq!(scene.world_transform(0), None);
+    }
+
+    #[test]
+    fn flattening_bakes_the_hierarchy_and_leaves_identity_nodes() {
+        let mut scene = Scene {
+            meshes: vec![Mesh {
+                name: "m".into(),
+                positions: vec![Vec3::ZERO],
+                normals: vec![Vec3::Y],
+                uvs: vec![Vec2::ZERO],
+                indices: Vec::new(),
+                material: None,
+            }],
+            nodes: vec![
+                Node {
+                    local: Mat4::from_translation(Vec3::new(1.0, 0.0, 0.0)),
+                    children: vec![1],
+                    ..Node::default()
+                },
+                Node {
+                    local: Mat4::from_translation(Vec3::new(0.0, 2.0, 0.0)),
+                    parent: Some(0),
+                    meshes: vec![0],
+                    ..Node::default()
+                },
+            ],
+            roots: vec![0],
+            ..Scene::default()
+        };
+        scene.flatten();
+        assert_eq!(scene.meshes.len(), 1);
+        assert_eq!(scene.meshes[0].positions[0], Vec3::new(1.0, 2.0, 0.0));
+        assert_eq!(scene.nodes.len(), 1);
+        assert_eq!(scene.nodes[0].parent, None);
+        assert_eq!(scene.roots, vec![0]);
+    }
+
+    #[test]
+    fn flattening_duplicates_a_mesh_drawn_by_two_nodes() {
+        // After flattening there is no other way to place it twice.
+        let mut scene = Scene {
+            meshes: vec![Mesh {
+                positions: vec![Vec3::ZERO],
+                normals: vec![Vec3::Y],
+                uvs: vec![Vec2::ZERO],
+                ..Mesh::default()
+            }],
+            nodes: vec![
+                Node { local: Mat4::from_translation(Vec3::X), meshes: vec![0], ..Node::default() },
+                Node { local: Mat4::from_translation(Vec3::Y), meshes: vec![0], ..Node::default() },
+            ],
+            roots: vec![0, 1],
+            ..Scene::default()
+        };
+        scene.flatten();
+        assert_eq!(scene.meshes.len(), 2, "one copy per placement");
+        assert_eq!(scene.meshes[0].positions[0], Vec3::X);
+        assert_eq!(scene.meshes[1].positions[0], Vec3::Y);
+    }
+
+    #[test]
+    fn flattening_a_scene_with_no_hierarchy_does_nothing() {
+        let mut scene = Scene { meshes: vec![triangle()], ..Scene::default() };
+        let before = scene.clone();
+        scene.flatten();
+        assert_eq!(scene, before);
     }
 }

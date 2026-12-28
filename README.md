@@ -45,7 +45,7 @@ println!("{} triangles in {} meshes", scene.triangle_count(), scene.meshes.len()
 # Ok::<(), mua_assets::AssetError>(())
 ```
 
-**151 tests.**
+**159 tests.**
 
 ```bash
 make test
@@ -70,13 +70,25 @@ counter-clockwise front faces — and so is this engine. That is the main reason
 glTF fits here better than a format needing a handedness flip: *a conversion you
 cannot see is a conversion you will apply twice.*
 
-**The node hierarchy is flattened.** `Mesh` has no transform, so each node's
-world matrix is baked into its positions, and normals go through the **inverse
-transpose** of the upper 3×3 — not the same matrix once a node has non-uniform
-scale. Squash a sphere on one axis with the wrong matrix and its normals tilt
-the wrong way, which looks like broken lighting rather than broken geometry. A
-flattened scene cannot be re-animated, which is why this is a limitation and not
-a design.
+**The node hierarchy is kept.** Meshes come out in **node-local space**, with
+the hierarchy in `Scene::nodes`.
+
+An earlier version baked each node's world matrix into its vertices at import.
+That is right for a static prop and destroys exactly the structure animation
+drives and an editor edits — a rigid segmented character arrives welded into one
+pose. The [Mitsuba 3 teardown](https://github.com/MUAEngine/study/blob/main/teardowns/mitsuba3.md)
+is where that was finally named: hierarchy is an *authoring* structure, and it
+is flattened on the way to the renderer, not on the way in from the file.
+
+`Scene::flatten` still does the baking — the same operation, at a time the
+caller chooses. Normals go through the **inverse transpose** of the upper 3×3,
+not the matrix itself: squash a sphere on one axis with the wrong one and its
+normals tilt the wrong way, which reads as broken lighting rather than broken
+geometry. A mesh drawn by two nodes is duplicated, because afterwards there is
+no other way to place it twice.
+
+OBJ has no hierarchy and still produces one identity node per mesh, so every
+importer yields the same shape and no consumer needs two code paths.
 
 **Buffers can come from anywhere.** `gltf::load` reads from the filesystem;
 `gltf::parse_with` takes a closure, so a virtual filesystem, an archive or a
@@ -194,8 +206,8 @@ part worth having.
   into pixels is the next piece of work.
 - **No skinning, animation or morph targets.** The data is in the glTF and this
   reader ignores it; a flattened scene has nowhere to put it.
-- **No scene graph.** glTF's node hierarchy is flattened into world-space
-  meshes at import. `Scene` grows nodes when skinning needs them.
+- **No animation sampling.** The hierarchy is imported; glTF's animation
+  channels that drive it are not read yet.
 - **No unsafe code.** `unsafe_code = "forbid"` at the workspace root: parsing
   untrusted files is exactly where it must not appear.
 

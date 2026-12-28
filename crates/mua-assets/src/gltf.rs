@@ -19,7 +19,7 @@
 //! | `.glb` binary container | yes |
 //! | Accessors: every component type, `byteStride`, `normalized` | yes |
 //! | Sparse accessors | yes |
-//! | Node hierarchy, `matrix` and TRS, flattened to world space | yes |
+//! | Node hierarchy, `matrix` and TRS, **preserved** | yes |
 //! | `TRIANGLES`, `TRIANGLE_STRIP`, `TRIANGLE_FAN` | yes |
 //! | Metallic-roughness materials, base-colour texture | yes |
 //! | Images by URI, `data:` URI or buffer view | yes, undecoded |
@@ -33,23 +33,26 @@
 //! is a better fit here than a format that needs a handedness flip: a
 //! conversion you cannot see is a conversion you will apply twice.
 //!
-//! # The node hierarchy is flattened
+//! # The node hierarchy is kept
 //!
-//! [`Mesh`] has no transform, so each node's world matrix is baked into the
-//! positions it produces, and the normals are transformed by the inverse
-//! transpose of its upper 3×3 — which is not the same matrix whenever the node
-//! has non-uniform scale. A flattened scene cannot be re-animated, which is why
-//! this is a limitation rather than a design: when skinning arrives, `Scene`
-//! grows nodes and this becomes an option rather than the only behaviour.
+//! Meshes come out in **node-local space**, with the hierarchy in
+//! [`Scene::nodes`]. An earlier version baked each node's world matrix into its
+//! vertices at import, which is right for a static prop and destroys exactly
+//! the structure animation drives and an editor edits — a rigid segmented
+//! character arrives welded into one pose.
+//!
+//! [`Scene::flatten`] does the baking when a caller wants it, which is the same
+//! operation at a time the caller chooses rather than one the importer forces.
 
+use std::collections::HashMap;
 use std::path::Path;
 
-use mua_math::{Vec2, Vec3};
+use mua_math::{Mat4, Quat, Vec2, Vec3, Vec4};
 
 use crate::base64;
 use crate::error::{AssetError, Location};
 use crate::json::{self, Json};
-use crate::mesh::{Image, ImageSource, Material, Mesh, Scene};
+use crate::mesh::{Image, ImageSource, Material, Mesh, Node, Scene};
 
 /// glTF component types, as the specification numbers them.
 const BYTE: usize = 5120;
@@ -413,7 +416,7 @@ impl Gltf<'_> {
 
     fn build(&self) -> Result<Scene, AssetError> {
         let (materials, images) = self.materials()?;
-        let mut scene = Scene { meshes: Vec::new(), materials, images };
+        let mut scene = Scene { materials, images, ..Scene::default() };
 
         // Walk the default scene's roots. A file with no `scenes` is legal and
         // means "no renderable scene", not "an error" — the meshes are still
@@ -427,8 +430,15 @@ impl Gltf<'_> {
             .map(|n| n.iter().filter_map(Json::as_index).collect())
             .unwrap_or_default();
 
+        // glTF node indices are not the scene's: a file may define nodes that
+        // no scene uses, and the walk visits only what is reachable. The map
+        // translates one numbering to the other.
+        let mut mapping: HashMap<usize, usize> = HashMap::new();
         for root in roots {
-            self.walk_node(root, &Transform::IDENTITY, 0, &mut scene)?;
+            let node = self.walk_node(root, None, 0, &mut scene, &mut mapping)?;
+            if let Some(node) = node {
+                scene.roots.push(node);
+            }
         }
         Ok(scene)
     }
@@ -436,10 +446,11 @@ impl Gltf<'_> {
     fn walk_node(
         &self,
         index: usize,
-        parent: &Transform,
+        parent: Option<usize>,
         depth: u32,
         scene: &mut Scene,
-    ) -> Result<(), AssetError> {
+        mapping: &mut HashMap<usize, usize>,
+    ) -> Result<Option<usize>, AssetError> {
         if depth > MAX_NODE_DEPTH {
             // glTF does not forbid a cycle, and no validator catches one.
             return Err(bad("the node hierarchy nests too deeply, or contains a cycle"));
@@ -448,29 +459,39 @@ impl Gltf<'_> {
             .array("nodes")
             .get(index)
             .ok_or_else(|| bad(format!("node {index} does not exist")))?;
-        let local = Transform::from_node(node);
-        let world = parent.then(&local);
+
+        let name = node
+            .get("name")
+            .and_then(Json::as_str)
+            .map_or_else(|| format!("node{index}"), str::to_owned);
+        let local = local_matrix(node);
+
+        let here = scene.nodes.len();
+        mapping.insert(index, here);
+        scene.nodes.push(Node { name: name.clone(), local, parent, ..Node::default() });
 
         if let Some(mesh_index) = node.get("mesh").and_then(Json::as_index) {
-            let name = node
-                .get("name")
-                .and_then(Json::as_str)
-                .map_or_else(|| format!("node{index}"), str::to_owned);
-            self.emit_mesh(mesh_index, &world, &name, scene)?;
+            let first = scene.meshes.len();
+            self.emit_mesh(mesh_index, &name, scene)?;
+            let added: Vec<usize> = (first..scene.meshes.len()).collect();
+            scene.nodes[here].meshes = added;
         }
 
         if let Some(children) = node.get("children").and_then(Json::as_array) {
             for child in children.iter().filter_map(Json::as_index) {
-                self.walk_node(child, &world, depth + 1, scene)?;
+                if let Some(child_node) =
+                    self.walk_node(child, Some(here), depth + 1, scene, mapping)?
+                {
+                    scene.nodes[here].children.push(child_node);
+                }
             }
         }
-        Ok(())
+        Ok(Some(here))
     }
 
     fn emit_mesh(
         &self,
         index: usize,
-        world: &Transform,
         node_name: &str,
         scene: &mut Scene,
     ) -> Result<(), AssetError> {
@@ -482,13 +503,31 @@ impl Gltf<'_> {
         let primitives = mesh.get("primitives").and_then(Json::as_array).unwrap_or(&[]);
 
         for (slot, primitive) in primitives.iter().enumerate() {
+            self.emit_primitive(index, slot, primitive, mesh_name, primitives.len(), scene)?;
+        }
+        Ok(())
+    }
+
+    /// One primitive of one mesh. A glTF mesh is a list of them, each with its
+    /// own material, which is the same "one mesh, one material" split the OBJ
+    /// reader makes for its own reasons.
+    fn emit_primitive(
+        &self,
+        index: usize,
+        slot: usize,
+        primitive: &Json,
+        mesh_name: &str,
+        primitive_count: usize,
+        scene: &mut Scene,
+    ) -> Result<(), AssetError> {
+        {
             // Default mode is TRIANGLES.
             let mode = primitive.get("mode").and_then(Json::as_index).unwrap_or(TRIANGLES);
             if !matches!(mode, TRIANGLES | TRIANGLE_STRIP | TRIANGLE_FAN) {
                 // Points and lines: skipped rather than refused. The RHI draws
                 // triangles, and a file containing a debug line is otherwise
                 // perfectly usable.
-                continue;
+                return Ok(());
             }
             let attributes = primitive.get("attributes");
             let Some(position_accessor) =
@@ -546,7 +585,7 @@ impl Gltf<'_> {
             }
 
             let mut out = Mesh {
-                name: if primitives.len() > 1 {
+                name: if primitive_count > 1 {
                     format!("{mesh_name}.{slot}")
                 } else {
                     mesh_name.to_owned()
@@ -558,12 +597,17 @@ impl Gltf<'_> {
                 material: primitive.get("material").and_then(Json::as_index),
             };
             for i in 0..vertex_count {
-                let p = Vec3::new(positions[i * 3], positions[i * 3 + 1], positions[i * 3 + 2]);
-                out.positions.push(world.point(p));
+                // Node-local, deliberately: the node's transform places it, and
+                // baking it here is what destroys the hierarchy.
+                out.positions.push(Vec3::new(
+                    positions[i * 3],
+                    positions[i * 3 + 1],
+                    positions[i * 3 + 2],
+                ));
                 let n = normals.as_ref().map_or(Vec3::ZERO, |values| {
                     Vec3::new(values[i * 3], values[i * 3 + 1], values[i * 3 + 2])
                 });
-                out.normals.push(world.normal(n));
+                out.normals.push(n);
                 out.uvs.push(
                     uvs.as_ref()
                         .map_or(Vec2::ZERO, |values| Vec2::new(values[i * 2], values[i * 2 + 1])),
@@ -769,118 +813,36 @@ fn percent_decode(uri: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| uri.to_owned())
 }
 
-/// A node's transform, kept as a 4×3 affine plus the normal matrix.
+/// A node's local transform as a matrix.
 ///
-/// A full 4×4 is not needed — glTF node transforms are affine — and keeping
-/// the normal matrix alongside means the inverse transpose is computed once per
-/// node rather than once per vertex.
-#[derive(Clone, Copy, Debug)]
-struct Transform {
-    /// Column-major upper 3×3.
-    basis: [[f32; 3]; 3],
-    translation: Vec3,
-    /// Inverse transpose of `basis`, for normals.
-    normal_basis: [[f32; 3]; 3],
-}
-
-impl Transform {
-    const IDENTITY: Self = Self {
-        basis: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-        translation: Vec3::ZERO,
-        normal_basis: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-    };
-
-    fn new(basis: [[f32; 3]; 3], translation: Vec3) -> Self {
-        Self { basis, translation, normal_basis: inverse_transpose(basis) }
-    }
-
-    fn from_node(node: &Json) -> Self {
-        if let Some(m) = node.get("matrix").and_then(Json::as_array) {
-            let v: Vec<f32> = m.iter().filter_map(Json::as_f32).collect();
-            if v.len() == 16 {
-                // glTF matrices are column-major, which is also this engine's
-                // convention, so the columns map straight across.
-                return Self::new(
-                    [[v[0], v[1], v[2]], [v[4], v[5], v[6]], [v[8], v[9], v[10]]],
-                    Vec3::new(v[12], v[13], v[14]),
-                );
-            }
-        }
-        // Otherwise TRS, applied in the specification's order: scale, then
-        // rotate, then translate.
-        let t = floats(node, "translation", [0.0, 0.0, 0.0]);
-        let t = Vec3::new(t[0], t[1], t[2]);
-        let s = floats(node, "scale", [1.0, 1.0, 1.0]);
-        let s = Vec3::new(s[0], s[1], s[2]);
-        // glTF stores a quaternion as xyzw, not wxyz. Reading it the other way
-        // round produces a rotation that looks almost right, which is worse
-        // than one that looks wrong.
-        let r = floats(node, "rotation", [0.0, 0.0, 0.0, 1.0]);
-
-        let [x, y, z, w] = r;
-        let rotation = [
-            [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + z * w), 2.0 * (x * z - y * w)],
-            [2.0 * (x * y - z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + x * w)],
-            [2.0 * (x * z + y * w), 2.0 * (y * z - x * w), 1.0 - 2.0 * (x * x + y * y)],
-        ];
-        let basis = [
-            [rotation[0][0] * s.x, rotation[0][1] * s.x, rotation[0][2] * s.x],
-            [rotation[1][0] * s.y, rotation[1][1] * s.y, rotation[1][2] * s.y],
-            [rotation[2][0] * s.z, rotation[2][1] * s.z, rotation[2][2] * s.z],
-        ];
-        Self::new(basis, t)
-    }
-
-    /// `self` followed by `child` — the child's transform applied in the
-    /// parent's space.
-    fn then(&self, child: &Self) -> Self {
-        let mut basis = [[0.0_f32; 3]; 3];
-        for (c, column) in basis.iter_mut().enumerate() {
-            for (r, slot) in column.iter_mut().enumerate() {
-                *slot = self.basis[0][r] * child.basis[c][0]
-                    + self.basis[1][r] * child.basis[c][1]
-                    + self.basis[2][r] * child.basis[c][2];
-            }
-        }
-        let t = self.point(child.translation);
-        Self::new(basis, t)
-    }
-
-    fn point(&self, p: Vec3) -> Vec3 {
-        Vec3::new(
-            self.basis[0][0] * p.x
-                + self.basis[1][0] * p.y
-                + self.basis[2][0] * p.z
-                + self.translation.x,
-            self.basis[0][1] * p.x
-                + self.basis[1][1] * p.y
-                + self.basis[2][1] * p.z
-                + self.translation.y,
-            self.basis[0][2] * p.x
-                + self.basis[1][2] * p.y
-                + self.basis[2][2] * p.z
-                + self.translation.z,
-        )
-    }
-
-    /// Transforms a normal by the inverse transpose, and renormalizes.
-    fn normal(&self, n: Vec3) -> Vec3 {
-        if n == Vec3::ZERO {
-            // Left for `generate_normals_by_position` to fill in.
-            return Vec3::ZERO;
-        }
-        let m = &self.normal_basis;
-        let out = Vec3::new(
-            m[0][0] * n.x + m[1][0] * n.y + m[2][0] * n.z,
-            m[0][1] * n.x + m[1][1] * n.y + m[2][1] * n.z,
-            m[0][2] * n.x + m[1][2] * n.y + m[2][2] * n.z,
-        );
-        if out.length_squared() > 1.0e-12 {
-            out.normalize()
-        } else {
-            Vec3::Y
+/// glTF writes either a 4×4 `matrix` or a translation/rotation/scale triple.
+/// The matrix form is kept verbatim: decomposing it is lossy for shear, and an
+/// importer should not lose information on the way in.
+fn local_matrix(node: &Json) -> Mat4 {
+    if let Some(values) = node.get("matrix").and_then(Json::as_array) {
+        let v: Vec<f32> = values.iter().filter_map(Json::as_f32).collect();
+        if v.len() == 16 {
+            // glTF matrices are column-major, which is also this engine's
+            // convention, so the columns map straight across.
+            return Mat4::from_cols(
+                Vec4::new(v[0], v[1], v[2], v[3]),
+                Vec4::new(v[4], v[5], v[6], v[7]),
+                Vec4::new(v[8], v[9], v[10], v[11]),
+                Vec4::new(v[12], v[13], v[14], v[15]),
+            );
         }
     }
+    let t = floats(node, "translation", [0.0, 0.0, 0.0]);
+    let s = floats(node, "scale", [1.0, 1.0, 1.0]);
+    // glTF stores a quaternion as xyzw, not wxyz. Reading it the other way
+    // round produces a rotation that looks almost right, which is worse than
+    // one that looks wrong.
+    let r = floats(node, "rotation", [0.0, 0.0, 0.0, 1.0]);
+    Mat4::from_scale_rotation_translation(
+        Vec3::new(s[0], s[1], s[2]),
+        Quat::new(r[0], r[1], r[2], r[3]).normalize(),
+        Vec3::new(t[0], t[1], t[2]),
+    )
 }
 
 /// Reads a fixed-length float array from a node, or the fallback.
@@ -900,49 +862,6 @@ fn floats<const N: usize>(node: &Json, key: &str, fallback: [f32; N]) -> [f32; N
     }
 }
 
-/// Inverse transpose of a 3×3, by the adjugate.
-///
-/// This is the matrix that transforms normals. Using the basis itself is
-/// correct only without non-uniform scale: squash a sphere on one axis and its
-/// normals tilt the wrong way, which looks like broken lighting rather than
-/// broken geometry. A singular basis — scale zero on an axis — falls back to
-/// the identity rather than producing `NaN`.
-fn inverse_transpose(m: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
-    let cofactor = [
-        [
-            m[1][1] * m[2][2] - m[1][2] * m[2][1],
-            m[1][2] * m[2][0] - m[1][0] * m[2][2],
-            m[1][0] * m[2][1] - m[1][1] * m[2][0],
-        ],
-        [
-            m[0][2] * m[2][1] - m[0][1] * m[2][2],
-            m[0][0] * m[2][2] - m[0][2] * m[2][0],
-            m[0][1] * m[2][0] - m[0][0] * m[2][1],
-        ],
-        [
-            m[0][1] * m[1][2] - m[0][2] * m[1][1],
-            m[0][2] * m[1][0] - m[0][0] * m[1][2],
-            m[0][0] * m[1][1] - m[0][1] * m[1][0],
-        ],
-    ];
-    let det = m[0][0] * cofactor[0][0] + m[0][1] * cofactor[0][1] + m[0][2] * cofactor[0][2];
-    if det.abs() < 1.0e-12 {
-        return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-    }
-    let inv = 1.0 / det;
-    // The cofactor matrix divided by the determinant *is* the inverse
-    // transpose: the adjugate is its transpose, so skipping that transpose is
-    // the whole trick.
-    let mut out = [[0.0_f32; 3]; 3];
-    for c in 0..3 {
-        for r in 0..3 {
-            out[c][r] = cofactor[c][r] * inv;
-        }
-    }
-    out
-}
-
-/// Test-only helper: `Result::unwrap_err`, but with a message.
 #[cfg(test)]
 trait UnwrapErrOr<T> {
     fn unwrap_err_or_else(self, f: impl FnOnce() -> AssetError) -> AssetError;
@@ -1138,9 +1057,35 @@ mod tests {
     }
 
     #[test]
+    fn the_hierarchy_survives_import() {
+        // The whole point of this change. A rigid segmented character — the
+        // thing a 1990s arcade shooter's enemies are made of — arrives welded
+        // into one pose if the importer bakes transforms into vertices.
+        let text = minimal("").replace(
+            r#""nodes": [{"mesh": 0}]"#,
+            r#""nodes": [
+                 {"name": "torso", "translation": [10,0,0], "children": [1]},
+                 {"name": "arm", "mesh": 0, "translation": [1,0,0]}
+               ]"#,
+        );
+        let scene = parse(&text, None).expect("parses");
+        assert_eq!(scene.nodes.len(), 2);
+        assert_eq!(scene.roots, vec![0]);
+        assert_eq!(scene.nodes[0].name, "torso");
+        assert_eq!(scene.nodes[0].children, vec![1]);
+        assert_eq!(scene.nodes[1].parent, Some(0));
+        assert_eq!(scene.nodes[1].meshes, vec![0]);
+        assert!(scene.nodes[0].meshes.is_empty(), "the torso node draws nothing itself");
+
+        // And the mesh is in node-local space, untouched by either transform.
+        assert_eq!(scene.meshes[0].positions[0], Vec3::ZERO);
+    }
+
+    #[test]
     fn transforms_compose_down_the_hierarchy() {
         // Parent translates by (10,0,0) and scales by 2; the child translates
-        // by (1,0,0). The vertex at the origin must land at 10 + 2*1 = 12.
+        // by (1,0,0). The child's world transform must put the origin at
+        // 10 + 2*1 = 12.
         let text = minimal("").replace(
             r#""nodes": [{"mesh": 0}]"#,
             r#""nodes": [
@@ -1149,21 +1094,42 @@ mod tests {
                ]"#,
         );
         let scene = parse(&text, None).expect("parses");
+        let world = scene.world_transform(1).expect("a world transform");
+        assert_eq!(world.transform_point3(Vec3::ZERO), Vec3::new(12.0, 0.0, 0.0));
+        assert_eq!(world.transform_point3(Vec3::X), Vec3::new(14.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn flattening_reproduces_what_the_importer_used_to_do() {
+        // `flatten` is the old behaviour, now at a time the caller chooses.
+        let text = minimal("").replace(
+            r#""nodes": [{"mesh": 0}]"#,
+            r#""nodes": [
+                 {"translation": [10,0,0], "scale": [2,2,2], "children": [1]},
+                 {"mesh": 0, "translation": [1,0,0]}
+               ]"#,
+        );
+        let mut scene = parse(&text, None).expect("parses");
+        scene.flatten();
+        assert_eq!(scene.validate(), None);
         assert_eq!(scene.meshes[0].positions[0], Vec3::new(12.0, 0.0, 0.0));
-        // And the scaled unit vector along X: 10 + 2*(1+1) = 14.
         assert_eq!(scene.meshes[0].positions[1], Vec3::new(14.0, 0.0, 0.0));
+        // Afterwards the hierarchy is one identity node per mesh.
+        assert_eq!(scene.nodes.len(), scene.meshes.len());
+        assert!(scene.nodes.iter().all(|n| n.parent.is_none()));
     }
 
     #[test]
     fn a_quarter_turn_about_y_moves_x_onto_minus_z() {
-        // Right-handed, +Y up: this is the convention check. If the quaternion
-        // were read as wxyz, or the handedness flipped, this lands elsewhere.
+        // Right-handed, +Y up: the convention check. If the quaternion were
+        // read as wxyz, or the handedness flipped, this lands elsewhere.
         let text = minimal("").replace(
             r#""nodes": [{"mesh": 0}]"#,
             r#""nodes": [{"mesh": 0, "rotation": [0, 0.7071068, 0, 0.7071068]}]"#,
         );
         let scene = parse(&text, None).expect("parses");
-        let p = scene.meshes[0].positions[1];
+        let world = scene.world_transform(0).expect("a world transform");
+        let p = world.transform_point3(Vec3::X);
         assert!((p.x).abs() < 1e-4 && (p.z + 1.0).abs() < 1e-4, "{p:?}");
     }
 
@@ -1177,33 +1143,82 @@ mod tests {
                  [1,0,0,0, 0,1,0,0, 0,0,1,0, 5,6,7,1]}]"#,
         );
         let scene = parse(&text, None).expect("parses");
-        assert_eq!(scene.meshes[0].positions[0], Vec3::new(5.0, 6.0, 7.0));
+        let world = scene.world_transform(0).expect("a world transform");
+        assert_eq!(world.transform_point3(Vec3::ZERO), Vec3::new(5.0, 6.0, 7.0));
     }
 
     #[test]
-    fn non_uniform_scale_tilts_normals_the_right_way() {
-        // Squashing on Y must not leave a normal that was (0,0,1) pointing
-        // somewhere else, and must tilt a diagonal normal *against* the squash.
-        // Using the basis instead of its inverse transpose gets this backwards,
-        // which looks like broken lighting rather than broken geometry.
-        let m = [[1.0, 0.0, 0.0], [0.0, 0.25, 0.0], [0.0, 0.0, 1.0]];
-        let t = Transform::new(m, Vec3::ZERO);
-        let flat = t.normal(Vec3::Z);
-        assert!((flat.z - 1.0).abs() < 1e-5, "{flat:?}");
-
-        let diagonal = t.normal(Vec3::new(0.0, 1.0, 1.0).normalize());
-        // Squashing Y by 4 makes the surface flatter, so its normal tilts
-        // *towards* Y, not away.
-        assert!(diagonal.y > 0.9, "the normal did not tilt towards Y: {diagonal:?}");
+    fn a_node_that_no_scene_uses_is_not_imported() {
+        // A file may define nodes no scene references. Importing them would
+        // put geometry in the world that the file does not place.
+        let text = minimal("").replace(
+            r#""nodes": [{"mesh": 0}]"#,
+            r#""nodes": [{"mesh": 0}, {"name": "orphan", "mesh": 0}]"#,
+        );
+        let scene = parse(&text, None).expect("parses");
+        assert_eq!(scene.nodes.len(), 1, "only the node the scene lists");
+        assert_eq!(scene.nodes[0].name, "node0");
     }
 
     #[test]
-    fn a_singular_transform_does_not_produce_nan_normals() {
+    fn flattening_non_uniform_scale_tilts_normals_the_right_way() {
+        // Squashing on Y must tilt a diagonal normal *towards* Y, because the
+        // surface becomes flatter. Using the basis instead of its inverse
+        // transpose gets this backwards, which reads as broken lighting rather
+        // than broken geometry.
+        let text = minimal(
+            r#", "materials": [{"name": "m"}]"#,
+        )
+        .replace(
+            r#""attributes": {"POSITION": 0}"#,
+            r#""attributes": {"POSITION": 0, "NORMAL": 1}"#,
+        )
+        .replace(
+            r#"{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}"#,
+            r#"{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+               {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3"}"#,
+        )
+        .replace(
+            r#""bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36}]"#,
+            r#""bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36},
+                               {"buffer": 1, "byteOffset": 0, "byteLength": 36}]"#,
+        )
+        .replace(
+            r#""buffers": [{"byteLength": 36,"#,
+            // Three normals of (0, 0.7071, 0.7071), normalized diagonals.
+            r#""buffers": [{"byteLength": 36, "uri": "data:application/octet-stream;base64,AAAAAPD/Nj/w/zY/AAAAAPD/Nj/w/zY/AAAAAPD/Nj/w/zY/"}, {"byteLength": 36,"#,
+        )
+        .replace(
+            r#""bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36},"#,
+            r#""bufferViews": [{"buffer": 1, "byteOffset": 0, "byteLength": 36},"#,
+        )
+        .replace(
+            r#"{"buffer": 1, "byteOffset": 0, "byteLength": 36}]"#,
+            r#"{"buffer": 0, "byteOffset": 0, "byteLength": 36}]"#,
+        )
+        .replace(
+            r#""nodes": [{"mesh": 0}]"#,
+            r#""nodes": [{"mesh": 0, "scale": [1, 0.25, 1]}]"#,
+        );
+        let mut scene = parse(&text, None).expect("parses");
+        let before = scene.meshes[0].normals[0];
+        assert!(before.y > 0.6 && before.z > 0.6, "the source normal is diagonal: {before:?}");
+
+        scene.flatten();
+        let after = scene.meshes[0].normals[0];
+        assert!(after.y > 0.9, "squashing Y should tilt the normal towards Y: {after:?}");
+    }
+
+    #[test]
+    fn flattening_a_singular_transform_does_not_produce_nan() {
         // Scale zero on an axis — a flattened node, which exporters do emit.
-        let t = Transform::new([[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]], Vec3::ZERO);
-        let n = t.normal(Vec3::Z);
-        assert!(n.x.is_finite() && n.y.is_finite() && n.z.is_finite(), "{n:?}");
-        assert!((n.length() - 1.0).abs() < 1e-5);
+        let text = minimal("")
+            .replace(r#""nodes": [{"mesh": 0}]"#, r#""nodes": [{"mesh": 0, "scale": [1,0,1]}]"#);
+        let mut scene = parse(&text, None).expect("parses");
+        scene.flatten();
+        for n in &scene.meshes[0].normals {
+            assert!(n.x.is_finite() && n.y.is_finite() && n.z.is_finite(), "{n:?}");
+        }
     }
 
     #[test]
